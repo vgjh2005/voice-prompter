@@ -11,7 +11,7 @@ class SongSearchDialog(wx.Dialog):
     def __init__(self, parent, controller):
         super().__init__(
             parent,
-            title="Voice Prompter 2 — 搜歌与本地歌词库",
+            title="Voice Prompter — 搜歌与本地歌词库",
             size=(740, 520),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )

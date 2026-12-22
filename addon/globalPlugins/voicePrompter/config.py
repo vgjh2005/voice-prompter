@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 ADDON_NAME = "voicePrompter"
-ADDON_VERSION = "2.0.0"
+ADDON_VERSION = "0.1.0"
 
 # 三种核心模式：
 # - speech: 演讲/朗读模式

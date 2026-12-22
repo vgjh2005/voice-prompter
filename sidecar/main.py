@@ -925,7 +925,7 @@ class SidecarServer:
         return True
 
     def serve_forever(self) -> None:
-        self.writer.send("ready", version="2.0.0")
+        self.writer.send("ready", version="0.1.0")
         raw_stdin = getattr(sys.stdin, "buffer", None)
         if raw_stdin is not None:
             for raw_bytes in iter(raw_stdin.readline, b""):
@@ -954,7 +954,7 @@ class SidecarServer:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Voice Prompter 2.0 Sidecar")
+    parser = argparse.ArgumentParser(description="Voice Prompter Sidecar")
     parser.add_argument("--mode", default="serve", choices=("serve", "recognize", "runtime-info"))
     args = parser.parse_args()
     if args.mode == "runtime-info":

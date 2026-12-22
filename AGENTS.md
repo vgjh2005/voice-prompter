@@ -1,4 +1,4 @@
-# AGENTS.md — Voice Prompter 2.0 工程与协作纪律
+# AGENTS.md — Voice Prompter 工程与协作纪律
 
 所有在此仓库工作的人类开发者与 AI Agent 必须严格遵守以下纪律，避免引入回归问题或干扰用户日常环境。
 

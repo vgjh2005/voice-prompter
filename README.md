@@ -1,8 +1,8 @@
-# Voice Prompter 2 — 给 NVDA 用户的离线智能演讲与唱歌提词器
+# Voice Prompter — 给 NVDA 用户的离线智能演讲与唱歌提词器
 
 演讲怕忘词、手里还要翻稿？唱歌记不住下一句、前奏或间奏总是踩不准点？唱到一半想换一首歌却懒得切出去找歌词？
 
-**Voice Prompter 2** 是一款专为 **NVDA 2026.1+** 读屏用户打造的离线智能提词器。它会安静地听着你说话或唱歌，在恰到好处的时机把下一句悄悄念到你的耳朵里——就像耳机里有一位懂你节奏的贴身提词员。
+**Voice Prompter** 是一款专为 **NVDA 2026.1+** 读屏用户打造的离线智能提词器。它会安静地听着你说话或唱歌，在恰到好处的时机把下一句悄悄念到你的耳朵里——就像耳机里有一位懂你节奏的贴身提词员。
 
 ---
 
@@ -39,7 +39,7 @@
 > **电脑里没装过 Python 也没关系！** 插件内置了全自动部署功能，会自动从国内镜像下载独立便携版 Python 与所需依赖，完全不依赖本机环境，也不会修改你电脑里原本的软件。
 
 ### 第一步：安装插件
-1. 打开本仓库右侧的 **[Releases 发布页](https://github.com/vgjh2005/voice-prompter/releases/latest)**，下载 `VoicePrompter-2.0.0.nvda-addon`。
+1. 打开本仓库右侧的 **[Releases 发布页](https://github.com/vgjh2005/voice-prompter/releases/latest)**，下载 `VoicePrompter-0.1.0.nvda-addon`。
 2. 双击安装包，按 NVDA 提示确认安装并重启 NVDA。
 
 ### 第二步：一键部署识别模型
@@ -129,7 +129,7 @@
 # 运行全量自动化回归与 8 阶段离线闭环自检（不消耗外网大流量）
 python tests/selfcheck.py
 
-# 构建 64/32 位语音宿主并生成 dist/VoicePrompter-2.0.0.nvda-addon
+# 构建 64/32 位语音宿主并生成 dist/VoicePrompter-0.1.0.nvda-addon
 python build.py
 ```
 

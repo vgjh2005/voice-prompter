@@ -127,7 +127,7 @@ class PrompterMenuView:
         add_action("manual", "打开用户手册(&L)", self._controller.open_user_manual)
 
         self._submenu_item = preferences.AppendSubMenu(
-            self._menu, "Voice Prompter(&V)", "Voice Prompter 2.0 离线智能演讲与唱歌提词器",
+            self._menu, "Voice Prompter(&V)", "Voice Prompter 离线智能演讲与唱歌提词器",
         )
         gui.mainFrame.sysTrayIcon.Bind(wx.EVT_MENU_OPEN, self._on_menu_open)
         gui.mainFrame.Bind(wx.EVT_MENU_OPEN, self._on_menu_open)

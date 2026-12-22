@@ -65,7 +65,7 @@ class SettingsDialog(wx.Dialog):
     def __init__(self, parent, controller):
         super().__init__(
             parent,
-            title="Voice Prompter 2 设置",
+            title="Voice Prompter 设置",
             size=(800, 640),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
@@ -81,7 +81,7 @@ class SettingsDialog(wx.Dialog):
 
         main_sizer = wx.BoxSizer(wx.VERTICAL)
         self.notebook = wx.Notebook(self)
-        self.notebook.SetName("Voice Prompter 2 设置分组")
+        self.notebook.SetName("Voice Prompter 设置分组")
         self._build_general_page()
         self._build_singing_page()
         self._build_voice_page()

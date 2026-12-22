@@ -155,7 +155,7 @@ class PrompterController:
         self.call_later(600, self._preprobe_runtime_async)
         if settings.get("restoreSession") and self.session.load():
             wx.CallAfter(self.announce, "有可供恢复的提词会话，可在 NVDA 选项菜单的 Voice Prompter 中恢复")
-        log.info("Voice Prompter 2.0 已加载")
+        log.info("Voice Prompter 0.1.0 已加载")
 
     def _preprobe_runtime_async(self) -> None:
         import threading
@@ -1526,7 +1526,7 @@ class PrompterController:
             self.document.change_mode(settings.get("mode"))
         self._sync_media_sync_state()
         self._sync_store_basics()
-        self.announce("Voice Prompter 2 设置已保存并应用")
+        self.announce("Voice Prompter 设置已保存并应用")
 
     def open_recognition_center(self, section: str = "overview", parent=None) -> None:
         if not self.store.state.can_open_recognition_center:
@@ -2039,4 +2039,4 @@ class PrompterController:
         self._song_dialog = None
         self.document = None
         self.command_layer.leave()
-        log.info("Voice Prompter 2.0 已卸载")
+        log.info("Voice Prompter 0.1.0 已卸载")

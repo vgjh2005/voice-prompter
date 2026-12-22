@@ -40,7 +40,7 @@ class RecognitionCenterDialog(wx.Dialog):
     def __init__(self, parent, controller, initial_section: str = "overview"):
         super().__init__(
             parent,
-            title="Voice Prompter 2 — 语音识别与模型智能部署",
+            title="Voice Prompter — 语音识别与模型智能部署",
             size=(900, 720),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )

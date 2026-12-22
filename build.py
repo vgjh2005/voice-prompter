@@ -19,8 +19,8 @@ VOICE_HOST_SRC = ROOT / "voiceHost" / "host.py"
 
 HOST64_NAME = "VoicePrompterVoiceHost.exe"
 HOST32_NAME = "VoicePrompterVoiceHost32.exe"
-ADDON_FILENAME = "VoicePrompter-2.0.0.nvda-addon"
-SOURCE_ZIP_NAME = "VoicePrompterV2Source.zip"
+ADDON_FILENAME = "VoicePrompter-0.1.0.nvda-addon"
+SOURCE_ZIP_NAME = "VoicePrompter-0.1.0-source.zip"
 
 PYTHON32_CANDIDATES = (
     Path(os.environ.get("LOCALAPPDATA", "")) / "VoicePrompterBuild" / "python32" / "python.exe",
@@ -95,7 +95,7 @@ def _zip_directory(directory: Path, archive_path: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="构建 Voice Prompter 2.0 附加组件")
+    parser = argparse.ArgumentParser(description="构建 Voice Prompter 0.1.0 附加组件")
     parser.add_argument("--rebuild-voice-host", action="store_true", help="强制重建 64/32 位语音宿主")
     parser.add_argument("--skip-selfcheck", action="store_true", help="跳过自检")
     args = parser.parse_args()

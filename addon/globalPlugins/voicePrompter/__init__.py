@@ -110,7 +110,7 @@ if globalPluginHandler is not None:
         def script_reportSentenceNumber(self, gesture):
             self.controller.report_sentence_number()
 
-        @script("报告 Voice Prompter 2 当前状态")
+        @script("报告 Voice Prompter 当前状态")
         def script_reportStatus(self, gesture):
             self.controller.report_status()
 
@@ -118,7 +118,7 @@ if globalPluginHandler is not None:
         def script_openDocument(self, gesture):
             self.controller.open_document()
 
-        @script("打开 Voice Prompter 2 设置")
+        @script("打开 Voice Prompter 设置")
         def script_openSettings(self, gesture):
             self.controller.open_settings()
 
