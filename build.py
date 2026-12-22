@@ -20,7 +20,6 @@ VOICE_HOST_SRC = ROOT / "voiceHost" / "host.py"
 HOST64_NAME = "VoicePrompterVoiceHost.exe"
 HOST32_NAME = "VoicePrompterVoiceHost32.exe"
 ADDON_FILENAME = "VoicePrompter-0.1.0.nvda-addon"
-SOURCE_ZIP_NAME = "VoicePrompter-0.1.0-source.zip"
 
 PYTHON32_CANDIDATES = (
     Path(os.environ.get("LOCALAPPDATA", "")) / "VoicePrompterBuild" / "python32" / "python.exe",
@@ -123,19 +122,6 @@ def main() -> int:
     addon_out = DIST / ADDON_FILENAME
     _zip_directory(staging, addon_out)
     print(f"构建完成：{addon_out}（{addon_out.stat().st_size / (1024 * 1024):.2f} MiB）")
-
-    # 2. 组装完整源码包
-    src_staging = BUILD / "source-staging"
-    shutil.rmtree(src_staging, ignore_errors=True)
-    src_staging.mkdir(parents=True, exist_ok=True)
-    for folder in ("addon", "sidecar", "voiceHost", "tests"):
-        _copy_tree_clean(ROOT / folder, src_staging / folder)
-    for top_file in ("README.md", "build.py"):
-        if (ROOT / top_file).is_file():
-            shutil.copy2(ROOT / top_file, src_staging / top_file)
-    src_zip = DIST / SOURCE_ZIP_NAME
-    _zip_directory(src_staging, src_zip)
-    print(f"构建完成：{src_zip}（{src_zip.stat().st_size / (1024 * 1024):.2f} MiB）")
     return 0
 
 
