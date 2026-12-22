@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Voice Prompter 2.0 用户手册</title>
+<style>
+body { font-family: "Microsoft YaHei", sans-serif; line-height: 1.7; max-width: 860px; margin: 24px auto; padding: 0 16px; }
+h1, h2 { border-bottom: 1px solid #ddd; padding-bottom: 6px; }
+code { background: #f4f4f4; padding: 2px 5px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>Voice Prompter 2.0 — 离线智能演讲与唱歌提词器</h1>
+<p>Voice Prompter 2.0 是一款专为 NVDA 2026.1+ 打造的独立架构提词器，同时面向<strong>演讲朗读</strong>、<strong>伴奏同步跟唱</strong>与<strong>弹唱/清唱自由跟唱</strong>三大场景。</p>
+
+<h2>核心特性</h2>
+<ul>
+  <li><strong>单一真相源菜单同步</strong>：菜单状态与可用/禁用状态实时反映加载模型、采集中、听唱搜歌、暂停与停止等真实阶段。</li>
+  <li><strong>字面 + 拼音/粤语近音混合模糊匹配</strong>：无需 100% 一字不差，大幅降低同音错字、方言口音或弹唱伴奏干扰导致的卡句。</li>
+  <li><strong>唱一句自动找歌词并缓存本地</strong>：唱或念出任意 1～2 句歌词即可优先离线查本地曲库、未命中自动联网搜 LRC 歌词，确认后自动缓存到本地以后离线秒开。</li>
+  <li><strong>开唱前提前提词（LRC 时间轴）</strong>：
+    <ul>
+      <li><strong>伴奏同步模式</strong>：自动同步 Windows 当前播放的伴奏进度（网易云/QQ音乐/本地播放器），在前奏、长间奏与每句开唱前按“估算朗读耗时 + 吸气余量”准时提前播报；长间奏可选开唱前 1 秒轻提示音。</li>
+      <li><strong>弹唱与清唱模式</strong>：自适应伴奏底噪 VAD + 超前语音触发 + 弹性节拍倍率估算，在自由变速弹唱时也能提前提示。</li>
+    </ul>
+  </li>
+  <li><strong>100% 兼容所有 64/32 位 NVDA 语音库 + 单耳耳返</strong>：独立宿主不切换 NVDA 当前语音，并支持指定独立输出声卡与左耳/右耳单声道提词（不走 nvwave 的旧驱动自动无感降级为双耳正常发声）。</li>
+</ul>
+
+<h2>快捷命令层（默认 <code>NVDA+Alt+V</code>）</h2>
+<ul>
+  <li><code>Space</code>：开始/停止跟随</li>
+  <li><code>P</code>：暂停/恢复跟随</li>
+  <li><code>F</code>：唱一句自动找歌词</li>
+  <li><code>Q</code>：打开搜歌与本地歌词库</li>
+  <li><code>M</code>：循环切换 演讲 / 弹唱与清唱 / 伴奏同步 模式</li>
+  <li><code>E</code>：循环切换 双耳 / 仅左耳 / 仅右耳 提词声道</li>
+  <li><code>N / B</code>（或方向键）：手动下一句 / 上一句；<code>C / X</code>：重报当前句 / 下一句</li>
+  <li><code>J</code>：数字跳句；<code>1 / 2 / 3</code>：强制普通话 / 强制粤语 / 自动语言（选歌候选期间按 <code>1~5</code> 直接载入对应候选）</li>
+  <li><code>O</code>：打开 TXT/LRC；<code>I</code>：捕获剪贴板；<code>K</code>：剪贴板监视；<code>T</code>：识别与模型中心；<code>G</code>：设置；<code>S</code>：报告状态</li>
+</ul>
+</body>
+</html>

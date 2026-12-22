@@ -1,0 +1,34 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# Local build outputs, PyInstaller hosts, and packaged addons (published via GitHub Releases)
+.build/
+.build_runtime/
+.build-runtime/
+dist/
+build/
+*.spec
+*.nvda-addon
+*.zip
+
+# Local ASR models, caches, and partial downloads (never commit multi-GB weights)
+.models/
+models/
+wheel-cache/
+*.onnx
+*.safetensors
+*.bin
+*.whl
+*.part
+*.part.state
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

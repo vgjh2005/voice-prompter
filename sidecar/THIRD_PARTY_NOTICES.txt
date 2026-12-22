@@ -1,0 +1,9 @@
+Voice Prompter 2.0 第三方许可与版权说明
+========================================
+
+- PortAudio / python-sounddevice: MIT License
+- sherpa-onnx / SenseVoiceSmall: Apache-2.0 / FunASR Model Open Source License v1.1
+- Qwen3-ASR / qwen-asr: Apache-2.0
+- Steinberg ASIO: 仅调用用户系统已注册的 ASIO COM 驱动接口，不含 ASIO SDK 头文件或二进制。
+- LRCLIB / 公开歌词源: 联网搜索仅在用户开启联网开关时按需触发，结果缓存于用户本地目录。
+- 本发行包不含任何大模型权重，模型权重由用户通过模型管理器按需下载或离线导入。

@@ -1,0 +1,394 @@
+"""Voice Prompter 2.0 自动化自检与回归测试套件。"""
+from __future__ import annotations
+
+import array
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ADDON_PKG_PARENT = ROOT / "addon" / "globalPlugins"
+sys.path.insert(0, str(ADDON_PKG_PARENT))
+sys.path.insert(0, str(ROOT))
+
+from voicePrompter.core.document import TimedDocument, normalize_text
+from voicePrompter.core.language import LanguageTracker, parse_voice_command
+from voicePrompter.core.matcher import HybridMatcher
+from voicePrompter.core.phonetics import char_match_score, text_to_pinyin_key
+from voicePrompter.core.phonetics_data import char_pinyin
+from voicePrompter.core.rate import SpeakingRateFollower, TempoTracker
+from voicePrompter.core.scheduler import LookaheadScheduler, SpeechDurationEstimator
+from voicePrompter.core.state import AppState, AppStateStore
+from voicePrompter.services.lyrics_cache import LocalLyricsLibrary
+
+
+def check_phonetics():
+    assert char_pinyin("现") == "xian" and char_pinyin("线") == "xian"
+    # 同音字得 1.75，平翘舌近音得 1.35，完全同字得 2.0
+    assert char_match_score("现", "现") == 2.0
+    assert char_match_score("现", "线") == 1.75
+    assert char_match_score("知", "资") == 1.35
+    assert char_match_score("星", "新") == 1.35
+    # 粤语同音字簇
+    assert char_match_score("嘅", "既", language="yue") == 1.75
+    assert char_match_score("爱", "花") < 0
+    assert "xian" in text_to_pinyin_key("现场")
+
+
+def check_lrc_and_document():
+    sample_lrc = """
+[ti:后来]
+[ar:刘若英]
+[00:01.00]作词：施人诚
+[00:10.00]后来 我总算学会了 如何去爱
+[00:15.50][01:15.50]可惜你 早已远去 消失在人海
+[00:26.00]后来 终于在眼泪中明白
+"""
+    doc = TimedDocument(sample_lrc, mode="singing_accompaniment")
+    assert doc.is_timed and doc.title == "后来" and doc.artist == "刘若英"
+    assert len(doc) == 4  # 多时间戳展开为 2 句，且过滤掉“作词：”行
+    assert abs(doc.utterances[0].start_time - 10.0) < 0.01
+    assert abs(doc.utterances[1].start_time - 15.5) < 0.01
+    assert abs(doc.utterances[2].start_time - 26.0) < 0.01
+    assert abs(doc.utterances[3].start_time - 75.5) < 0.01
+    assert doc.index_at_time(12.0) == 0
+    assert doc.index_at_time(16.0) == 1
+    assert abs(doc.interval_to_next(1) - 10.5) < 0.01
+
+
+def check_hybrid_matcher():
+    # 1. 长句被去重识别器切为 4 段增量，且带多个同音错字（无需 100% 正确）仍流畅推进！
+    doc = TimedDocument("各位亲爱的来宾大家好欢迎来到今天的活动现场。\n接下来有请主持人上台发言。", mode="speech")
+    matcher = HybridMatcher()
+    d1 = matcher.process(doc, "各位亲爱", "zh", True, "standard", "standard", phonetic=True)
+    assert d1.advance_to is None and not d1.lost
+    d2 = matcher.process(doc, "的来宾大家", "zh", True, "standard", "standard", phonetic=True)
+    assert d2.advance_to is None and not d2.lost
+    d3 = matcher.process(doc, "好欢迎来到今", "zh", True, "standard", "standard", phonetic=True)
+    assert d3.advance_to is None and not d3.lost
+    # 故意写同音错字 “天德活东线场”
+    d4 = matcher.process(doc, "天德活东线场", "zh", True, "standard", "standard", phonetic=True)
+    assert d4.advance_to == 1, f"同音错字长句增量应正常推进：{d4}"
+
+    # 2. 弹唱模式（singing_live）+ 极早档（very_early）：唱到一半带同音错字也能提前报下一句！
+    song = TimedDocument("后来我总算学会了如何去爱\n可惜你早已远去消失在人海", mode="singing_live")
+    matcher.reset()
+    early = matcher.process(song, "后来我总算学汇了", "zh", True, "very_early", "standard", phonetic=True)
+    assert early.advance_to == 1, f"弹唱极早档应提前触发下一句：{early}"
+
+
+def check_lookahead_scheduler():
+    lrc = """
+[ti:测试曲]
+[00:10.00]第一句在前奏结束后开唱
+[00:12.00]紧接着的快歌第二句字数特别多用来测试自动短提示
+[00:25.00]经过十三秒长间奏后的第三句
+"""
+    doc = TimedDocument(lrc, mode="singing_accompaniment")
+    est = SpeechDurationEstimator()
+    est.observe("测试一下当前语音的实际朗读速度", "oneCore|zh", 60, 2.2)
+    sched = LookaheadScheduler(est)
+
+    # 前奏 5 秒时，距离第 0 句（10s）还有 5s，暂不报词（默认最长提前 5s，按字数约提前 3.2s）
+    sched.sync_media_timeline(5.0, True, now=100.0)
+    assert sched.poll(doc, 100.0, voice_id="oneCore|zh", rate=60) == []
+
+    # 到了 7.5 秒（距离 10.0s 还有 2.5s）：必须在开唱前提前念出第 0 句！
+    acts = sched.poll(doc, 102.5, voice_id="oneCore|zh", rate=60)
+    assert any(a.kind == "prompt" and a.sentence_index == 0 for a in acts), f"前奏应提前报第 0 句：{acts}"
+
+    # 到了 9.2 秒（开唱前 0.8s）：长前奏触发轻提示音！
+    acts_beep = sched.poll(doc, 104.2, voice_id="oneCore|zh", rate=60)
+    assert any(a.kind == "beep" and a.sentence_index == 0 for a in acts_beep), f"前奏应触发提示音：{acts_beep}"
+
+    # 到了 10.2 秒：同步第 0 句，且第 1 句在 12.0s（间隔仅 2 秒），应自动切换为短提示！
+    acts_fast = sched.poll(doc, 105.2, voice_id="oneCore|zh", rate=60, length_mode="auto")
+    prompt_1 = next((a for a in acts_fast if a.kind == "prompt" and a.sentence_index == 1), None)
+    assert prompt_1 is not None and prompt_1.short, f"快歌紧接句应自动缩短提词：{acts_fast}"
+
+    # 弹唱模式（singing_live）：ASR 校准第 1 句后，遇到 13 秒长间奏也会提前报第 2 句！
+    doc_live = TimedDocument(lrc, mode="singing_live")
+    sched_live = LookaheadScheduler()
+    sched_live.calibrate_from_asr(doc_live, 0, now=200.0)
+    sched_live.calibrate_from_asr(doc_live, 1, now=202.0)  # tempo ratio = 1.0
+    # 模拟经过 11 秒间奏，距离第 2 句（25s）还剩 2 秒
+    acts_live = sched_live.poll(doc_live, 213.0, voice_id="oneCore|zh", rate=60)
+    assert any(a.kind == "prompt" and a.sentence_index == 2 for a in acts_live), f"弹唱长间奏应自动提前报下一段：{acts_live}"
+
+    # 伴奏前奏时差自动锁偏移 + 手动 ±0.5s 微调测试
+    sched_off = LookaheadScheduler()
+    sched_off.sync_media_timeline(6.0, True, now=300.0)
+    locked = sched_off.lock_offset_from_asr(doc, 0, media_position=6.0)  # 原曲 10s 开唱，伴奏 6s 就开唱 -> 偏移 +4.0s
+    assert locked == 4.0 and abs(sched_off.current_song_time(300.0) - 10.0) < 0.01
+    assert sched_off.nudge_offset(0.5) == 4.5
+
+    # ACRCloud 签名、WAV 打包与 music/humming 解析测试
+    import numpy as np
+    from sidecar.acrcloud import build_acr_signature, parse_acr_response, pcm_float32_to_wav_bytes
+    sig = build_acr_signature("demo_key", "demo_secret", "1700000000")
+    assert len(sig) == 28 and sig.endswith("=")
+    wav_bytes = pcm_float32_to_wav_bytes(np.zeros(16000, dtype=np.float32), 16000)
+    assert wav_bytes[:4] == b"RIFF" and b"WAVE" in wav_bytes[:16]
+    parsed = parse_acr_response({
+        "status": {"code": 0, "msg": "Success"},
+        "metadata": {
+            "humming": [{"title": "后来", "artists": [{"name": "刘若英"}], "score": 0.88, "duration_ms": 341000}],
+            "music": [{"title": "后来", "artists": [{"name": "刘若英"}], "score": 96, "duration_ms": 341000, "play_offset_ms": 14500}],
+        },
+    })
+    assert len(parsed) == 1 and parsed[0].match_type == "music" and parsed[0].play_offset_seconds == 14.5
+
+
+def check_state_and_menu_sync():
+    # 纯函数校验菜单视图逻辑，不依赖 wx 实例！
+    import importlib.util
+    menu_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / "menu.py").read_text(encoding="utf-8")
+    assert "sysTrayIcon.Bind(wx.EVT_MENU_OPEN, self._on_menu_open)" in menu_src
+    assert ".Destroy(" not in menu_src and ".Remove(" not in menu_src
+
+    store = AppStateStore()
+    seen = []
+    store.subscribe(lambda prev, cur: seen.append((prev.run_state, cur.run_state)))
+    store.update(run_state="loading", microphone_status="loading", has_document=True, sentence_count=10)
+    assert store.state.can_pause is False
+    assert store.state.can_capture_clipboard is False
+    assert store.state.can_restore_session is False
+    assert store.state.can_open_recognition_center is False
+
+    store.update(run_state="following", microphone_status="capturing")
+    assert store.state.can_pause is True
+    assert store.state.is_capturing is True
+
+    store.update(run_state="stopped", microphone_status="released")
+    assert store.state.can_capture_clipboard is True
+    assert store.state.can_restore_session is True
+    assert store.state.can_open_recognition_center is True
+    assert seen == [("stopped", "loading"), ("loading", "following"), ("following", "stopped")]
+
+
+def check_local_lyrics_cache():
+    tmp = Path(tempfile.mkdtemp(prefix="vp2-lyrics-test-"))
+    try:
+        lib = LocalLyricsLibrary(str(tmp))
+        lrc = "[00:10.00]后来我总算学会了如何去爱\n[00:16.00]可惜你早已远去消失在人海\n"
+        saved = lib.save_song("后来", "刘若英", lrc, source="lrclib")
+        assert saved.is_file() and saved.suffix == ".lrc"
+        # 用带同音错字的清唱片段离线秒查！
+        hits = lib.search("我总算学汇了如和去爱", limit=3, language="zh")
+        assert hits and hits[0].title == "后来" and hits[0].has_lrc, f"本地音素搜歌失败：{hits}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_voice_commands_and_rate():
+    assert parse_voice_command("切换粤语", following=True) == ("language", "yue")
+    assert parse_voice_command("唱一句找歌词", following=False) == ("control", "search_sing")
+    assert parse_voice_command("第2个", following=False, has_candidates=True) == ("pick_candidate", "2")
+    assert parse_voice_command("搜歌后来", following=False) == ("search_query", "后来")
+    assert parse_voice_command("搜歌后来", following=True) is None  # 跟随中防误触正文
+
+    lt = LanguageTracker("auto")
+    assert not lt.observe("yue")
+    assert lt.observe("yue") and lt.locked and lt.language == "yue"
+
+    rf = SpeakingRateFollower()
+    rf.note(0, 10, 0.0, 1.0, False, False)
+    cps = rf.note(0, 10, 0.8, 2.0, False, False)
+    assert cps is not None and cps > 7.0
+    assert rf.next_rate(50, True, "speech") > 50
+
+
+def check_vad_and_sidecar_protocol():
+    import numpy as np
+    from sidecar.vad import AdaptiveVAD, normalize_gain_for_asr, prepare_singing_clip_for_asr
+    vad = AdaptiveVAD(16000, mode="adaptive")
+    silence = np.zeros(8000, dtype=np.float32)
+    assert not vad.is_voice_active(silence)
+    t = np.arange(8000, dtype=np.float32) / 16000.0
+    # 模拟专业低增益声卡（如 RME Fireface UCX，RMS 仅约 0.005）也必须稳定检出并自动增益归一化！
+    quiet_voice = (0.006 * np.sin(2 * np.pi * 600.0 * t) + 0.003 * np.sin(2 * np.pi * 1200.0 * t)).astype(np.float32)
+    assert vad.is_voice_active(quiet_voice), "低电平专业声卡人声应被 AdaptiveVAD 检出"
+    boosted = normalize_gain_for_asr(quiet_voice)
+    assert float(np.max(np.abs(boosted))) > 0.10, "低电平音频应自动增益归一化"
+    # 听唱前后长静音裁剪：2s静音 + 0.5s声音 + 2.5s静音 -> 裁剪后应大幅缩短并保留有效人声
+    padded = np.concatenate([np.zeros(32000, dtype=np.float32), quiet_voice, np.zeros(40000, dtype=np.float32)])
+    trimmed = prepare_singing_clip_for_asr(padded, 16000)
+    assert trimmed.size < padded.size * 0.6 and float(np.max(np.abs(trimmed))) > 0.20
+
+    # 真实启动 sidecar/main.py 做一轮 JSON-RPC 握手与退出自检
+    proc = subprocess.Popen(
+        [sys.executable, str(ROOT / "sidecar" / "main.py"), "--mode", "serve"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdin is not None
+        ready = json.loads(proc.stdout.readline().decode("utf-8"))
+        assert ready.get("type") == "ready"
+        proc.stdin.write(b'{"type":"checkRuntime","requestId":1}\n')
+        proc.stdin.flush()
+        got_rt = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline().decode("utf-8")
+            if not line:
+                break
+            evt = json.loads(line)
+            if evt.get("type") == "runtimeStatus":
+                assert evt["status"]["pythonBits"] == 64
+                got_rt = True
+                break
+        assert got_rt, "Sidecar 未返回 runtimeStatus"
+        # 回归测试：中文 UTF-8 命令（如 searchLyrics）必须由 sidecar 按 UTF-8 正确收发，绝不因 Windows GBK 编码触发代理字符崩溃。
+        zh_cmd = json.dumps({"type": "searchLyrics", "requestId": 2, "query": "后来我总算学会了如何去爱", "limit": 2}, ensure_ascii=False).encode("utf-8") + b"\n"
+        proc.stdin.write(zh_cmd)
+        proc.stdin.flush()
+        got_lrc = False
+        deadline = time.monotonic() + 12.0
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline().decode("utf-8")
+            if not line:
+                break
+            evt = json.loads(line)
+            if evt.get("type") == "lyricsSearchResult" and evt.get("requestId") == 2:
+                assert evt.get("query") == "后来我总算学会了如何去爱", f"中文 query 乱码：{evt}"
+                got_lrc = True
+                break
+        assert got_lrc, "Sidecar 未返回中文 searchLyrics 结果"
+        proc.stdin.write(b'{"type":"shutdown"}\n')
+        proc.stdin.flush()
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+
+
+def check_voice_host_ear_routing():
+    sys.path.insert(0, str(ROOT / "voiceHost"))
+    import host as vh_mod
+
+    # 1. 单声道 PCM -> 左耳 [s, 0] / 右耳 [0, s]
+    mono = array.array("h", [1000, -2000, 3000]).tobytes()
+    left = array.array("h")
+    left.frombytes(vh_mod.route_pcm16_ear_channel(mono, 1, "left"))
+    assert list(left) == [1000, 0, -2000, 0, 3000, 0]
+
+    right = array.array("h")
+    right.frombytes(vh_mod.route_pcm16_ear_channel(mono, 1, "right"))
+    assert list(right) == [0, 1000, 0, -2000, 0, 3000]
+
+    # 2. 双声道 PCM -> 右耳静音
+    stereo = array.array("h", [500, 600, -700, -800]).tobytes()
+    stereo_left = array.array("h")
+    stereo_left.frombytes(vh_mod.route_pcm16_ear_channel(stereo, 2, "left"))
+    assert list(stereo_left) == [500, 0, -700, 0]
+
+    # 3. 柔和进唱提示音单耳校验
+    beep_r = array.array("h")
+    beep_r.frombytes(vh_mod.generate_cue_beep_pcm16(ear_channel="right"))
+    assert all(s == 0 for s in beep_r[0::2]) and any(s != 0 for s in beep_r[1::2])
+
+    # 4. VoiceHost 单元测试（含切音色重读 supportedSettings + cancel 清理尾音 + silence）
+    class DummySetting:
+        def __init__(self, ident):
+            self.id = ident
+
+    class DummySynth:
+        def __init__(self):
+            self._voice = "v1"
+            self.supportedSettings = [DummySetting("voice"), DummySetting("rate"), DummySetting("pitch")]
+            self.rate = 50
+            self.cancelled = 0
+
+        @property
+        def voice(self):
+            return self._voice
+
+        @voice.setter
+        def voice(self, val):
+            self._voice = val
+            self.supportedSettings = [DummySetting("voice"), DummySetting("rate")]
+
+        def speak(self, seq):
+            pass
+
+        def cancel(self):
+            self.cancelled += 1
+
+    class DummyProto:
+        def __init__(self):
+            self.sent = []
+        def send(self, msg):
+            self.sent.append(msg)
+
+    class DummyRT:
+        ear_state = vh_mod.EarChannelState("left")
+        class commands:
+            class IndexCommand:
+                def __init__(self, i):
+                    self.index = i
+        def play_beep(self, **kw):
+            return True
+
+    proto = DummyProto()
+    vh = vh_mod.VoiceHost(DummyRT(), "silence", proto)
+    vh.instance = DummySynth()
+    vh.speak({"id": 1, "text": "测试", "voice": "v2", "rate": 65, "pitch": 70})
+    started = next(m for m in proto.sent if m["type"] == "started")
+    assert "pitch" in started["unsupported"] and vh.instance.rate == 65
+    assert any(m["type"] == "finished" and m["id"] == 1 for m in proto.sent)
+    vh.cancel({"id": 1})
+    assert vh.instance.cancelled == 1
+
+
+def check_exit_safety_guards():
+    ctrl_src = (ADDON_PKG_PARENT / "voicePrompter" / "app" / "controller.py").read_text(encoding="utf-8")
+    assert "Remove(" not in ctrl_src and ".Destroy(" not in ctrl_src
+    assert "self.menu_view.detach()" in ctrl_src
+    # 回归守卫：非模态对话框的 _on_close 必须直接 Destroy()，无 wx.SpinCtrlDouble，且多行框防短换行。
+    for dlg_name in ("settings_dialog.py", "recognition_center.py", "song_search_dialog.py"):
+        dlg_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / dlg_name).read_text(encoding="utf-8")
+        assert "self.Destroy()" in dlg_src, f"{dlg_name} 缺少 self.Destroy()"
+        assert "wx.ID_CANCEL" not in dlg_src and "wx.ID_CLOSE" not in dlg_src, f"{dlg_name} 不应使用会触发 OnCloseWindow 循环的按钮 ID"
+        assert "wx.SpinCtrlDouble" not in dlg_src, f"{dlg_name} 不应使用 NVDA 难以朗读标签的 wx.SpinCtrlDouble"
+        assert "SetName(" in dlg_src or "addLabeledControl" in dlg_src, f"{dlg_name} 必须设置无障碍名称"
+    rc_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / "recognition_center.py").read_text(encoding="utf-8")
+    assert "CustomCheckListBox" in rc_src and "wx.CheckListBox(" not in rc_src and "event.Skip()" in rc_src
+    assert "wx.TE_DONTWRAP" in rc_src and "start_smart_deploy" in rc_src
+    assert "_build_runtime_page" not in rc_src, "模型与运行环境必须合并为单个智能部署页面"
+    assert "modelDirectory" in rc_src and "recognizerRuntimeDirectory" in rc_src
+    st_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / "settings_dialog.py").read_text(encoding="utf-8")
+    assert "model_dir_ctrl" not in st_src and "runtime_dir_ctrl" not in st_src, "目录设置应已迁移到模型与环境智能部署页"
+    ss_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / "song_search_dialog.py").read_text(encoding="utf-8")
+    assert "wx.TE_DONTWRAP" in ss_src, "搜歌预览编辑框应防短换行"
+    # 回归守卫：语音宿主缓存已应用属性，避免重复 COM 调用拖慢响应。
+    host_src = (ROOT / "voiceHost" / "host.py").read_text(encoding="utf-8")
+    assert "_applied_cache" in host_src and "earChannel" in host_src
+    voice_src = (ADDON_PKG_PARENT / "voicePrompter" / "services" / "voice.py").read_text(encoding="utf-8")
+    assert "speak_if_ready" in voice_src and "start_async" in voice_src
+
+
+def main() -> int:
+    check_phonetics()
+    check_lrc_and_document()
+    check_hybrid_matcher()
+    check_lookahead_scheduler()
+    check_state_and_menu_sync()
+    check_local_lyrics_cache()
+    check_voice_commands_and_rate()
+    check_vad_and_sidecar_protocol()
+    check_voice_host_ear_routing()
+    check_exit_safety_guards()
+    from tests.test_zero_to_deployed import run_all as run_zero_to_deployed
+    run_zero_to_deployed()
+    print("Voice Prompter 2.0 自动化自检：全部通过！")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
