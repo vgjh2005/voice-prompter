@@ -781,6 +781,77 @@ def test_five_recommendations_e2e():
     assert rec_cpu["tiers"] == ["low"]
 
 
+def test_strict_runtime_isolation_and_standalone_bootstrap():
+    """阶段 8：指定运行环境目录严格隔离（绝不借用系统 Python）+ 从零引导校验（本地环回，0 代理流量）。"""
+    from voicePrompter.services import runtime_env as re_mod
+
+    tmp = Path(tempfile.mkdtemp(prefix="vp2-strict-iso-"))
+    try:
+        empty_rt = tmp / "my-empty-runtime"
+        empty_rt.mkdir()
+        re_mod.clear_runtime_cache()
+        sel = re_mod.resolve_runtime(
+            configured_dir=str(empty_rt),
+            addon_root=ROOT / "addon",
+            source_root=ROOT,
+            use_cache=False,
+        )
+        # 严格断言：指定空目录时绝不能偷偷回退到系统 miniconda/PATH 中的 Python！
+        assert sel.ready is False, f"空运行环境目录不应被判定为 ready：{sel}"
+        assert sel.needs_bootstrap is True and sel.python.valid is False and sel.python.path == ""
+        assert sel.strict_directory == str(empty_rt) and sel.target_dir == str(empty_rt)
+
+        # 未存在的目录同样严格隔离
+        nonexist = tmp / "brand-new-dir"
+        sel2 = re_mod.resolve_runtime(
+            configured_dir=str(nonexist),
+            addon_root=ROOT / "addon",
+            source_root=ROOT,
+            use_cache=False,
+        )
+        assert sel2.ready is False and sel2.needs_bootstrap is True and sel2.python.path == ""
+
+        # 验证 embeddable ._pth 配置生成
+        fake_py_dir = tmp / "embed-check"
+        fake_py_dir.mkdir()
+        (fake_py_dir / "python313.zip").write_bytes(b"")
+        re_mod._configure_embed_pth(fake_py_dir)
+        pth_text = (fake_py_dir / "python313._pth").read_text(encoding="utf-8")
+        assert "Lib\\site-packages" in pth_text and "import site" in pth_text
+        assert (fake_py_dir / "Lib" / "site-packages").is_dir()
+
+        # 验证本地 PEP 503 pip wheel 解析与 SHA-256 篡改拒绝
+        pip_html = (
+            '<html><body>'
+            '<a href="/simple/pip/pip-25.0-py3-none-any.whl#sha256=' + ("a" * 64) + '">pip-25.0</a>'
+            '<a href="/simple/pip/pip-25.1.1-py3-none-any.whl#sha256=' + ("b" * 64) + '">pip-25.1.1</a>'
+            '</body></html>'
+        ).encode("utf-8")
+        with _LocalRangeServer({"/simple/pip/": pip_html, "/bad-py.zip": b"corrupted"}) as srv:
+            url, fname, sha = re_mod._resolve_pip_wheel_url(srv.url("/simple"), bypass_proxy=True)
+            assert url.endswith("pip-25.1.1-py3-none-any.whl") and fname == "pip-25.1.1-py3-none-any.whl" and sha == "b" * 64
+
+            # 错误 SHA-256 必须拒绝
+            ok, msg = re_mod.bootstrap_standalone_python(
+                str(tmp / "bad-target"),
+                python_urls=[(srv.url("/bad-py.zip"), True, "0" * 64)],
+            )
+            assert ok is False and "SHA-256" in msg
+
+            # 取消事件必须立刻中断
+            ev = threading.Event()
+            ev.set()
+            ok_c, msg_c = re_mod.bootstrap_standalone_python(
+                str(tmp / "cancel-target"),
+                cancel_event=ev,
+                python_urls=[(srv.url("/bad-py.zip"), True, "")],
+            )
+            assert ok_c is False and "取消" in msg_c
+    finally:
+        re_mod.clear_runtime_cache()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_all() -> None:
     test_zero_dep_bare_venv_sidecar()
     print("  [通过] 阶段 1：0 依赖裸 venv + 0 模型目录 Sidecar 启动与安全降级")
@@ -796,6 +867,8 @@ def run_all() -> None:
     print("  [通过] 阶段 6：单页多选智能部署规划 + Sidecar smartDeploy 全链路 + 重复点击 0 流量跳过")
     test_five_recommendations_e2e()
     print("  [通过] 阶段 7：5 项扩展能力（国内免代理直连、FireRed/Whisper 新模型、空间清理、25% 节流播报、硬件推荐）")
+    test_strict_runtime_isolation_and_standalone_bootstrap()
+    print("  [通过] 阶段 8：指定目录严格隔离（绝不借用系统 Python）+ 从零独立 Python 引导与校验")
 
 
 if __name__ == "__main__":

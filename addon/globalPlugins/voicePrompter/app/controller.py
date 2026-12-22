@@ -48,7 +48,7 @@ from ..core.state import AppStateStore
 from ..services.clipboard import ClipboardMonitor
 from ..services.lyrics_cache import LocalLyricsLibrary, SongCandidate
 from ..services.protocol import SidecarProtocol, make_command
-from ..services.runtime_env import clear_runtime_cache, ensure_runtime_venv, resolve_runtime
+from ..services.runtime_env import bootstrap_standalone_python, clear_runtime_cache, resolve_runtime
 from ..services.session import SessionStore
 from ..services.voice import VoiceRouter, split_voice
 from ..ui.command_layer import CommandLayerController
@@ -118,6 +118,7 @@ class PrompterController:
         self._modal_open = False
         self._pending_timers: list = []
         self._deploy_announcer = DeployProgressAnnouncer()
+        self._bootstrap_cancel = None
 
         # 会话与剪贴板
         cfg_dir = globalVars.appArgs.configPath or os.path.expanduser("~")
@@ -1567,6 +1568,92 @@ class PrompterController:
         if self._sidecar and self._sidecar.running:
             self._sidecar.send(make_command("stopInputTest", request_id=self._next_request_id()))
 
+    def _offline_inspect_models(self, model_dir: str) -> dict:
+        """当目标运行环境尚未初始化（0 Python）时，直接用纯标准库读取 models.json 检查本地模型文件。"""
+        import json
+        addon_root = Path(__file__).resolve().parents[2]
+        source_root = Path(__file__).resolve().parents[3]
+        manifest_path = None
+        for cand in (addon_root / "sidecar" / "models.json", source_root / "sidecar" / "models.json"):
+            if cand.is_file():
+                manifest_path = cand
+                break
+        if manifest_path is None:
+            return {}
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8")).get("models") or {}
+        except Exception:
+            return {}
+        root = Path(model_dir or settings.get("modelDirectory") or "")
+        result: dict = {}
+        for tier, info in manifest.items():
+            folder = root / tier
+            files_spec = info.get("files") or {}
+            total_size = sum(int(m.get("size") or 0) for m in files_spec.values())
+            missing = []
+            corrupted = []
+            present = 0
+            for rel, m in files_spec.items():
+                p = folder / rel
+                if not p.is_file():
+                    missing.append(rel)
+                else:
+                    sz = p.stat().st_size
+                    present += sz
+                    if sz != int(m.get("size") or 0):
+                        corrupted.append(rel)
+            valid = (not missing) and (not corrupted)
+            reason = f"缺少 {len(missing)} 个文件" if missing else (f"{len(corrupted)} 个文件大小不符" if corrupted else "")
+            result[tier] = {
+                "tier": tier,
+                "displayName": info.get("displayName", tier),
+                "version": info.get("version", ""),
+                "runtime": info.get("runtime", ""),
+                "runtimeReady": False,
+                "valid": valid,
+                "path": str(folder),
+                "totalBytes": total_size,
+                "presentBytes": present,
+                "missing": missing,
+                "corrupted": corrupted,
+                "reason": reason,
+            }
+        return result
+
+    def _offline_runtime_status(self, sel) -> dict:
+        import shutil
+        target = sel.target_dir or (settings.get("recognizerRuntimeDirectory") or "")
+        probe_path = Path(target)
+        while not probe_path.exists() and probe_path.parent != probe_path:
+            probe_path = probe_path.parent
+        try:
+            disk_free = round(shutil.disk_usage(probe_path).free / (1024 ** 3), 2)
+        except Exception:
+            disk_free = 0.0
+        return {
+            "python": "",
+            "pythonVersion": "",
+            "pythonBits": 64,
+            "uninitialized": True,
+            "targetDir": target,
+            "strictDirectory": sel.strict_directory,
+            "coreReady": False,
+            "whisperReady": False,
+            "fullReady": False,
+            "cudaReady": False,
+            "gpu": {"installed": False, "version": "", "cudaBuild": "", "cudaAvailable": False, "name": "", "vramGiB": 0.0},
+            "diskFreeGiB": disk_free,
+            "wheelCacheBytes": 0,
+            "packages": {},
+            "recommendation": {
+                "tiers": ["low"],
+                "reason": f"目标运行环境目录（{target}）尚未搭建独立 Python；点击“一键智能部署所选模型”将自动下载约 10.4 MB 官方独立 Python 3.13.5 从零构建（不借用本机任何其他 Python）。",
+                "estimatedBytes": 0,
+                "diskFreeGiB": disk_free,
+                "enoughDisk": True,
+            },
+        }
+
     def refresh_models(self, verify_hash: bool = False) -> None:
         if self._ensure_sidecar(announce_error=False):
             self._sidecar.send(
@@ -1575,6 +1662,9 @@ class PrompterController:
                     modelDirectory=settings.get("modelDirectory"), verifyHash=verify_hash,
                 )
             )
+            return
+        if self._alive(self._center_dialog):
+            self._center_dialog.show_models(self._offline_inspect_models(settings.get("modelDirectory")))
 
     def download_model(self, tier: str) -> None:
         if self._ensure_sidecar():
@@ -1582,6 +1672,7 @@ class PrompterController:
                 make_command(
                     "downloadModel", request_id=self._next_request_id(),
                     tier=tier, modelDirectory=settings.get("modelDirectory"),
+                    mirror=settings.get("downloadMirror") or "cn_direct",
                 )
             )
 
@@ -1601,22 +1692,32 @@ class PrompterController:
     def refresh_runtime_status(self) -> None:
         if self._ensure_sidecar(announce_error=False):
             self._sidecar.send(make_command("checkRuntime", request_id=self._next_request_id()))
+            return
+        sel = self.runtime_selection()
+        if self._alive(self._center_dialog):
+            self._center_dialog.show_runtime_status(self._offline_runtime_status(sel))
 
     def install_runtime(self, profile: str) -> None:
         if self._ensure_sidecar():
-            self._sidecar.send(make_command("installRuntime", request_id=self._next_request_id(), profile=profile))
+            self._sidecar.send(
+                make_command(
+                    "installRuntime", request_id=self._next_request_id(),
+                    profile=profile, mirror=settings.get("downloadMirror") or "cn_direct",
+                )
+            )
 
     def apply_deployment_directories(
         self,
         model_dir: str,
         runtime_dir: str,
         *,
-        create_venv_if_empty: bool = False,
+        bootstrap_if_missing: bool = False,
+        mirror: str | None = None,
         verify_hash: bool = False,
         on_ready=None,
         announce_change: bool = False,
     ) -> None:
-        """在模型与环境智能部署页内即时保存目录，必要时自动初始化/切换运行环境并回调后续下载。"""
+        """在智能部署页即时保存目录；指定运行环境目录严格隔离，部署时若目录无 Python 则从零下载独立 Python 3.13.5 搭建。"""
         model_dir = (model_dir or "").strip()
         runtime_dir = (runtime_dir or "").strip()
         old_model = (settings.get("modelDirectory") or "").strip()
@@ -1627,10 +1728,13 @@ class PrompterController:
             updates["modelDirectory"] = model_dir
         if runtime_changed:
             updates["recognizerRuntimeDirectory"] = runtime_dir
+        if mirror:
+            updates["downloadMirror"] = mirror
         if updates:
             settings.update(updates)
+        active_mirror = settings.get("downloadMirror") or "cn_direct"
 
-        need_switch = runtime_changed or (not (self._sidecar and self._sidecar.running)) or create_venv_if_empty
+        need_switch = runtime_changed or (not (self._sidecar and self._sidecar.running)) or bootstrap_if_missing
         if not need_switch:
             if on_ready is not None:
                 on_ready()
@@ -1642,25 +1746,52 @@ class PrompterController:
             return
 
         import threading
-        addon_root = Path(__file__).resolve().parents[2]
-        source_root = Path(__file__).resolve().parents[3]
+        self._bootstrap_cancel = threading.Event()
+        cancel_ev = self._bootstrap_cancel
 
         def worker():
-            if create_venv_if_empty and runtime_dir:
-                ok, info = ensure_runtime_venv(runtime_dir, addon_root=addon_root, source_root=source_root)
+            if runtime_changed:
+                clear_runtime_cache()
+                if not self.store.state.is_active:
+                    self._close_sidecar()
+            sel = self.runtime_selection()
+            if not sel.ready and bootstrap_if_missing:
+                target = runtime_dir or sel.target_dir
+                def emit_status(msg: str):
+                    if self._alive(self._center_dialog):
+                        wx.CallAfter(self._center_dialog.show_deploy_progress, {"stage": "bootstrap", "message": msg})
+                if settings.get("announceDeployProgress"):
+                    wx.CallAfter(self.announce, f"目标目录尚无独立 Python，正在从零搭建 Python 3.13 运行环境到 {target}")
+                ok, info = bootstrap_standalone_python(
+                    target,
+                    mirror=active_mirror,
+                    on_status=emit_status,
+                    cancel_event=cancel_ev,
+                )
                 if info and self._alive(self._center_dialog):
                     wx.CallAfter(self._center_dialog.append_deploy_log, info)
                 if not ok:
                     wx.CallAfter(self._on_deploy_prep_failed, info)
                     return
-            if runtime_changed or create_venv_if_empty:
                 clear_runtime_cache()
                 if not self.store.state.is_active:
                     self._close_sidecar()
-            sel = self.runtime_selection()
+                sel = self.runtime_selection()
+
             if not sel.ready:
-                err = "；".join(sel.problems) or sel.sidecar.error or "识别运行环境不可用"
-                wx.CallAfter(self._on_deploy_prep_failed, err)
+                def finish_uninit():
+                    if not self.ready:
+                        return
+                    if on_ready is not None:
+                        err = "；".join(sel.problems) or sel.sidecar.error or "识别运行环境尚未初始化"
+                        self._on_deploy_prep_failed(err)
+                        return
+                    if self._alive(self._center_dialog):
+                        self._center_dialog.show_runtime_status(self._offline_runtime_status(sel))
+                        self._center_dialog.show_models(self._offline_inspect_models(settings.get("modelDirectory")))
+                    if announce_change:
+                        self.announce("已切换到指定运行环境目录；该目录尚未初始化，点击一键智能部署将从零下载独立 Python 并搭建")
+                wx.CallAfter(finish_uninit)
                 return
 
             def finish_on_ui():
@@ -1681,7 +1812,7 @@ class PrompterController:
     def _on_deploy_prep_failed(self, message: str) -> None:
         if self._alive(self._center_dialog):
             self._center_dialog.show_deploy_error(message)
-        self.announce(f"无法切换到目标运行环境：{message}")
+        self.announce(f"准备独立运行环境未完成：{message}")
 
     def start_smart_deploy(
         self,
@@ -1690,7 +1821,7 @@ class PrompterController:
         runtime_dir: str,
         mirror: str | None = None,
     ) -> None:
-        """保存页面当前目录与下载源配置，必要时立即切换到新运行环境，然后启动多选一键智能部署。"""
+        """保存页面当前目录与下载源配置；目标目录无 Python 时自动从零搭建独立 Python 3.13.5 + pip，再启动多选一键智能部署。"""
         valid_tiers = {"low", "firered", "whisper", "medium", "high"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
@@ -1716,7 +1847,8 @@ class PrompterController:
         self.apply_deployment_directories(
             model_dir,
             runtime_dir,
-            create_venv_if_empty=True,
+            bootstrap_if_missing=True,
+            mirror=active_mirror,
             on_ready=launch,
         )
 
@@ -1754,6 +1886,8 @@ class PrompterController:
         self.apply_deployment_directories(model_dir, runtime_dir, on_ready=launch)
 
     def cancel_deploy(self) -> None:
+        if self._bootstrap_cancel is not None:
+            self._bootstrap_cancel.set()
         if self._sidecar and self._sidecar.running:
             self._sidecar.send(make_command("cancelDeploy", request_id=self._next_request_id()))
         self.announce("已发送取消部署请求，已完成的分片缓存将保留")

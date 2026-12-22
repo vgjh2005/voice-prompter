@@ -286,6 +286,9 @@ class RecognitionCenterDialog(wx.Dialog):
 
         steps: list[str] = []
         est_rt_bytes = 0
+        if self._runtime.get("uninitialized"):
+            steps.append("从零下载独立 Python 3.13.5 + pip（约 12 MB）")
+            est_rt_bytes += int(15 * (1024 ** 2))
         if needs_qwen:
             if not self._runtime.get("fullReady"):
                 steps.append("8 线程安装完整 CUDA 运行库")
@@ -489,18 +492,26 @@ class RecognitionCenterDialog(wx.Dialog):
         rec = self._runtime.get("recommendation") or {}
         if rec.get("reason"):
             self.hardware_rec_label.SetLabel(f"硬件推荐：{rec['reason']}")
-        lines = [
-            f"Python 解释器：{self._runtime.get('python', '')}（{self._runtime.get('pythonVersion', '')}，{self._runtime.get('pythonBits', 64)} 位）",
-            f"轻量核心依赖（SenseVoice / FireRedASR）：{'已就绪' if self._runtime.get('coreReady') else '未安装（勾选对应模型将自动安装）'}",
-            f"Whisper 轻量引擎（Faster-Whisper）：{'已就绪' if self._runtime.get('whisperReady') else '未安装（勾选 Whisper Turbo 将自动安装）'}",
-            f"完整 CUDA 依赖（Qwen3-ASR）：{'已就绪' if self._runtime.get('fullReady') else '未安装（勾选平衡/高精度档将自动 8 线程安装）'}",
-            f"GPU 加速状态：{gpu_text}",
-            f"运行环境盘可用空间：{self._runtime.get('diskFreeGiB', 0)} GiB；安装缓存占用：{cache_mb:.1f} MB",
-            "核心依赖包：" + "；".join(
-                f"{name}={'已安装 ' + str(pkg.get('version') or '') if pkg.get('verified') else '未安装'}"
-                for name, pkg in (self._runtime.get("packages") or {}).items()
-            ),
-        ]
+        if self._runtime.get("uninitialized"):
+            target_dir = self._runtime.get("targetDir") or "（默认托管目录）"
+            lines = [
+                f"目标运行环境目录：{target_dir}（尚未初始化独立 Python，绝不借用本机其他目录的 Python）",
+                "部署方式：点击“一键智能部署所选模型”后，将自动下载官方独立 Python 3.13.5（约 10.4 MB，国内镜像直连免代理）并从零引导安装 pip 与所选依赖。",
+                f"目标盘可用空间：{self._runtime.get('diskFreeGiB', 0)} GiB",
+            ]
+        else:
+            lines = [
+                f"Python 解释器：{self._runtime.get('python', '')}（{self._runtime.get('pythonVersion', '')}，{self._runtime.get('pythonBits', 64)} 位）",
+                f"轻量核心依赖（SenseVoice / FireRedASR）：{'已就绪' if self._runtime.get('coreReady') else '未安装（勾选对应模型将自动安装）'}",
+                f"Whisper 轻量引擎（Faster-Whisper）：{'已就绪' if self._runtime.get('whisperReady') else '未安装（勾选 Whisper Turbo 将自动安装）'}",
+                f"完整 CUDA 依赖（Qwen3-ASR）：{'已就绪' if self._runtime.get('fullReady') else '未安装（勾选平衡/高精度档将自动 8 线程安装）'}",
+                f"GPU 加速状态：{gpu_text}",
+                f"运行环境盘可用空间：{self._runtime.get('diskFreeGiB', 0)} GiB；安装缓存占用：{cache_mb:.1f} MB",
+                "核心依赖包：" + "；".join(
+                    f"{name}={'已安装 ' + str(pkg.get('version') or '') if pkg.get('verified') else '未安装'}"
+                    for name, pkg in (self._runtime.get("packages") or {}).items()
+                ),
+            ]
         self._summary_lines = lines
         self._refresh_deploy_text()
         self._rebuild_model_checklist()

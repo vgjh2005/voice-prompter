@@ -403,7 +403,11 @@ def _pip_install(
         for key in _PROXY_ENV_KEYS:
             env.pop(key, None)
 
-    cmd = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *extra_args, *arguments]
+    cmd = [
+        sys.executable, "-m", "pip", "install",
+        "--disable-pip-version-check", "--no-warn-script-location",
+        *extra_args, *arguments,
+    ]
     if on_status:
         route_note = "（清华国内直连）" if mirror == "cn_direct" else ""
         on_status(f"正在安装{route_note}：{' '.join(arguments[:5])}")
