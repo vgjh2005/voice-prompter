@@ -138,10 +138,15 @@ class CommandLayerController:
         if key_set & help_keys:
             if not self._latched:
                 self._deadline = time.monotonic() + 10.0
+            custom_packs = self._ctrl.language_packs.custom_packs()[:6]
+            ext_help = (
+                "，" + "，".join(f"{4 + idx} {p.display_name}" for idx, p in enumerate(custom_packs))
+                if custom_packs else ""
+            )
             self._ctrl.announce(
                 "命令层：空格开始或停止，P 暂停，N 下一句，B 上一句，C 重报当前句，X 重报下一句，"
                 "J 数字跳句，R 朗读句编号，M 切换演讲/弹唱/伴奏模式，F 唱一句或哼唱找歌词，Q 打开搜歌与曲库，"
-                "左中括号提词提前半秒，右中括号提词延后半秒，1 普通话，2 粤语，3 自动语言，E 切换双耳或单耳提词，"
+                f"左中括号提词提前半秒，右中括号提词延后半秒，1 普通话，2 粤语，3 自动语言{ext_help}，E 切换双耳或单耳提词，"
                 "K 剪贴板监视，V 读剪贴板，O 打开文稿，I 捕获剪贴板，T 识别与模型中心，S 报告状态，G 设置，Escape 退出"
             )
             return
@@ -176,6 +181,8 @@ class CommandLayerController:
             "g": self._ctrl.open_settings,
             "r": self._ctrl.report_sentence_number,
         }
+        for idx, pack in enumerate(self._ctrl.language_packs.custom_packs()[:6]):
+            actions[str(4 + idx)] = lambda code=pack.code: self._ctrl.set_language(code)
         action = next((actions[k] for k in keys if k in actions), None)
         self._finish_key()
         if action:

@@ -13,8 +13,12 @@ MAX_UTTERANCES = 10_000
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?；;…])")
 _CLAUSE_SPLIT = re.compile(r"(?<=[，,、：:])")
-_NON_CONTENT = re.compile(r"[^\w\u4e00-\u9fff\u3400-\u4dbf]+")
+_NON_CONTENT = re.compile(r"[^\w\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]+")
 _STAGE_TAG = re.compile(r"[\[\(（【][^\]\)）】]{1,20}[\]\)）】]")
+_LATIN_WORD_RE = re.compile(r"[a-zA-Z0-9]+")
+_KATAKANA_START = 0x30A1
+_KATAKANA_END = 0x30F6
+_KANA_OFFSET = 0x30A1 - 0x3041
 _LRC_TIME = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
 _LRC_META = re.compile(r"^\[(ti|ar|al|by|offset)\s*:(.*)\]$", re.IGNORECASE)
 _CREDIT_LINE = re.compile(
@@ -40,13 +44,47 @@ class Utterance:
         return self.start_time is not None
 
 
-def normalize_text(text: str) -> str:
-    """统一全半角、大小写、去舞台标记与标点，保留汉字/字母/数字。"""
+def fold_katakana(text: str) -> str:
+    """将日文片假名折叠为平假名，便于日文歌词混写容错。"""
+    if not text:
+        return ""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if _KATAKANA_START <= code <= _KATAKANA_END:
+            out.append(chr(code - _KANA_OFFSET))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def spoken_unit_count(text: str) -> float:
+    """按实际发音节拍估算等效字数：汉字/假名/谚文各算 1 单元，英文单词按每 ~3.5 字母 1 单元，避免中英混唱高估朗读耗时。"""
+    cleaned = _STAGE_TAG.sub("", text or "").strip()
+    if not cleaned:
+        return 1.0
+    units = 0.0
+    pos = 0
+    for m in _LATIN_WORD_RE.finditer(cleaned):
+        prefix = cleaned[pos:m.start()]
+        units += sum(1.0 for c in prefix if not c.isspace() and _NON_CONTENT.match(c) is None)
+        word_len = len(m.group(0))
+        units += max(1.0, word_len / 3.5)
+        pos = m.end()
+    tail = cleaned[pos:]
+    units += sum(1.0 for c in tail if not c.isspace() and _NON_CONTENT.match(c) is None)
+    return max(1.0, round(units, 2))
+
+
+def normalize_text(text: str, *, fold_kana: bool = False) -> str:
+    """统一全半角、大小写、去舞台标记与标点，完整保留汉字、英文字母、数字、日文假名与韩文谚文。"""
     if not text:
         return ""
     cleaned = unicodedata.normalize("NFKC", text)
     cleaned = _STAGE_TAG.sub("", cleaned)
     cleaned = _NON_CONTENT.sub("", cleaned)
+    if fold_kana:
+        cleaned = fold_katakana(cleaned)
     return cleaned.lower()
 
 

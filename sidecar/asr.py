@@ -86,21 +86,36 @@ def is_non_speech_hallucination(result: RecognitionResult) -> bool:
     return len(stripped) <= 3
 
 
-def normalize_language(value: str, forced: str = "auto") -> str:
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]{2,}")
+
+
+def normalize_language(value: str, forced: str = "auto", profiles: dict[str, dict] | None = None) -> str:
     if forced and forced != "auto":
         return forced
-    value = (value or "").lower()
-    if not value:
+    val = (value or "").strip().lower()
+    if not val:
         return "unknown"
-    if "cantonese" in value or "yue" in value or "粤语" in value:
+    if profiles:
+        for code, prof in profiles.items():
+            aliases = prof.get("detectedAliases") or ()
+            for alias in aliases:
+                a = str(alias).strip().lower()
+                if not a:
+                    continue
+                if len(a) <= 3:
+                    if re.search(rf"(?:^|[^a-z]){re.escape(a)}(?:[^a-z]|$)", val):
+                        return code
+                elif a in val:
+                    return code
+    if "cantonese" in val or "yue" in val or "粤语" in val:
         return "yue"
-    if "chinese" in value or "mandarin" in value or re.search(r"(?:^|[^a-z])zh(?:[^a-z]|$)", value):
+    if "chinese" in val or "mandarin" in val or re.search(r"(?:^|[^a-z])zh(?:[^a-z]|$)", val):
         return "zh"
-    if "english" in value or re.search(r"(?:^|[^a-z])en(?:[^a-z]|$)", value):
+    if "english" in val or re.search(r"(?:^|[^a-z])en(?:[^a-z]|$)", val):
         return "en"
-    if "japanese" in value or re.search(r"(?:^|[^a-z])ja(?:[^a-z]|$)", value):
+    if "japanese" in val or re.search(r"(?:^|[^a-z])ja(?:[^a-z]|$)", val):
         return "ja"
-    if "korean" in value or re.search(r"(?:^|[^a-z])ko(?:[^a-z]|$)", value):
+    if "korean" in val or re.search(r"(?:^|[^a-z])ko(?:[^a-z]|$)", val):
         return "ko"
     return "unknown"
 
@@ -148,9 +163,21 @@ class SenseVoiceASR:
                 debug=False,
             )
 
-    def transcribe(self, samples, language: str = "auto", context: str = "") -> RecognitionResult:
+    def transcribe(
+        self,
+        samples,
+        language: str = "auto",
+        context: str = "",
+        language_profiles: dict[str, dict] | None = None,
+    ) -> RecognitionResult:
         import numpy as np
-        requested = language if language in {"auto", "zh", "yue", "en", "ja", "ko"} else "auto"
+        prof = (language_profiles or {}).get(language) or {}
+        sv_lang = str(prof.get("sensevoice") or language or "auto").strip().lower()
+        requested = sv_lang if sv_lang in {"auto", "zh", "yue", "en", "ja", "ko"} else "auto"
+        # 国语/粤语默认允许混英语：当上下文中出现英文单词且允许混英时，用 auto 避免把英文强行音译成汉字！
+        allow_en = bool(prof.get("allowEnglishMixing", language in {"zh", "yue", "auto"}))
+        if requested in {"zh", "yue"} and allow_en and context and _ASCII_WORD_RE.search(context):
+            requested = "auto"
         with self._lock:
             if self._closed:
                 return RecognitionResult("", "unknown")
@@ -175,7 +202,7 @@ class SenseVoiceASR:
         emotion = parse_sensevoice_emotion(raw_emotion, raw_text)
         return RecognitionResult(
             filter_hallucination(raw_text),
-            normalize_language(detected, language),
+            normalize_language(detected, language, profiles=language_profiles),
             event=event,
             emotion=emotion,
         )
@@ -234,16 +261,32 @@ class QwenASR:
             self.device = "cpu"
         self._tier = tier
 
-    def transcribe(self, samples, language: str = "auto", context: str = "") -> RecognitionResult:
+    def transcribe(
+        self,
+        samples,
+        language: str = "auto",
+        context: str = "",
+        language_profiles: dict[str, dict] | None = None,
+    ) -> RecognitionResult:
         import numpy as np
-        language_name = {
-            "zh": "Chinese",
-            "yue": "Cantonese",
-            "en": "English",
-            "ja": "Japanese",
-            "ko": "Korean",
-        }.get(language)
+        prof = (language_profiles or {}).get(language) or {}
+        if language == "auto":
+            language_name = None
+        elif prof.get("qwen"):
+            language_name = str(prof["qwen"])
+        else:
+            language_name = {
+                "zh": "Chinese",
+                "yue": "Cantonese",
+                "en": "English",
+                "ja": "Japanese",
+                "ko": "Korean",
+            }.get(language)
+        # 国语/粤语默认允许混英语：若当前窗口含较多英文词且允许混英，放开 language=None 配合双语 context 获得最佳中英混唱识别！
+        allow_en = bool(prof.get("allowEnglishMixing", language in {"zh", "yue", "auto"}))
         ctx = (context or "").strip()[:240]
+        if language in {"zh", "yue"} and allow_en and ctx and len(_ASCII_WORD_RE.findall(ctx)) >= 2:
+            language_name = None
         with self._lock:
             if self._closed or self._model is None:
                 return RecognitionResult("", "unknown")
@@ -258,7 +301,10 @@ class QwenASR:
         if not results:
             return RecognitionResult("", "unknown")
         first = results[0]
-        return RecognitionResult(filter_hallucination(first.text), normalize_language(first.language, language))
+        return RecognitionResult(
+            filter_hallucination(first.text),
+            normalize_language(first.language, language, profiles=language_profiles),
+        )
 
     def warmup(self):
         import numpy as np
@@ -302,7 +348,13 @@ class FireRedASR:
         self._recognizer.decode_stream(stream)
         return filter_hallucination(getattr(stream.result, "text", ""))
 
-    def transcribe(self, samples, language: str = "auto", context: str = "") -> RecognitionResult:
+    def transcribe(
+        self,
+        samples,
+        language: str = "auto",
+        context: str = "",
+        language_profiles: dict[str, dict] | None = None,
+    ) -> RecognitionResult:
         import numpy as np
         arr = np.asarray(samples, dtype=np.float32).reshape(-1)
         max_samples = int(16000 * MAX_FIRERED_SECONDS)
@@ -323,7 +375,7 @@ class FireRedASR:
                         parts.append(part_text)
                 text = " ".join(parts).strip()
         # FireRedASR 原生支持普通话/粤语/方言/英语但不输出语种标签，auto 模式不硬编码 "zh" 以免误锁粤语！
-        return RecognitionResult(text, normalize_language("", language))
+        return RecognitionResult(text, normalize_language("", language, profiles=language_profiles))
 
     def warmup(self):
         import numpy as np

@@ -14,7 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..config import PROMPT_CONFIG
-from .document import TimedDocument, Utterance
+from .document import TimedDocument, Utterance, spoken_unit_count
 from .rate import TempoTracker
 
 
@@ -41,17 +41,17 @@ class SpeechDurationEstimator:
         return max(2.2, min(11.0, 2.2 + (rate / 100.0) * 6.0))
 
     def estimate_seconds(self, text: str, voice_id: str, rate: int) -> float:
-        chars = max(1, len(text.strip()))
+        units = spoken_unit_count(text)
         bucket = int(rate) // 5 * 5
         cps = self._cps_table.get((voice_id, bucket), self._default_cps(rate))
         # 加上 0.25s 语音引擎起播开销
-        return 0.25 + (chars / max(1.8, cps))
+        return 0.25 + (units / max(1.8, cps))
 
     def observe(self, text: str, voice_id: str, rate: int, actual_seconds: float) -> None:
-        chars = len(text.strip())
-        if chars < 3 or actual_seconds < 0.25 or actual_seconds > 15.0:
+        units = spoken_unit_count(text)
+        if units < 3 or actual_seconds < 0.25 or actual_seconds > 15.0:
             return
-        measured_cps = max(1.8, min(12.0, chars / max(0.15, actual_seconds - 0.15)))
+        measured_cps = max(1.8, min(12.0, units / max(0.15, actual_seconds - 0.15)))
         bucket = int(rate) // 5 * 5
         key = (voice_id, bucket)
         previous = self._cps_table.get(key, self._default_cps(rate))

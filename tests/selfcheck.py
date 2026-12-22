@@ -346,12 +346,79 @@ def check_voice_host_ear_routing():
     assert vh.instance.cancelled == 1
 
 
+def check_phase2_language_packs_and_mixed_en():
+    from voicePrompter.core.document import spoken_unit_count
+    from voicePrompter.core.language_packs import LanguagePack, LanguagePackRegistry
+    from voicePrompter.core.phonetics import sync_custom_language_packs
+    from sidecar import asr as asr_mod
+
+    # 1. 国语/粤语默认允许混英语：字面+近音匹配与发音节拍估算
+    assert spoken_unit_count("Because I love you 爱着你") < 12.0  # 英文按单词音节估算而非 20 个汉字
+    doc_mix = TimedDocument("Baby 我真系好挂住你 love you forever\n下一句准备接唱", mode="singing_live")
+    m = HybridMatcher()
+    # 故意把 baby 唱成 babe、love 唱成 luv、挂住带粤语同音错字
+    dec = m.process(doc_mix, "babe我真系好挂住你 luv you forever", "yue", True, "standard", "standard", phonetic=True)
+    assert dec.advance_to == 1, f"粤语混英语近音匹配应流畅推进：{dec}"
+
+    # 2. 默认语言仅内置 zh/yue，且遇到 "en" 不误切走语言锁
+    tmp = Path(tempfile.mkdtemp(prefix="vp2-langpack-test-"))
+    try:
+        reg = LanguagePackRegistry(tmp)
+        assert list(reg.language_choices().keys()) == ["auto", "zh", "yue"]
+        lt = LanguageTracker("auto", registry=reg)
+        assert lt.observe("en") is False and not lt.locked  # 未装独立英语包时，混英不破坏自动锁
+        assert lt.observe("yue") is False
+        assert lt.observe("yue") is True and lt.language == "yue"
+
+        # 3. 新增扩展语言（模板 + 自定义同音字表 + 音素映射配套文件 + 专属语音 + 导出/导入闭环）
+        ja_pack = reg.create_from_template("ja")
+        assert ja_pack.code == "ja" and ja_pack.fold_katakana is True
+        assert (tmp / "ja" / "language.json").is_file() and (tmp / "ja" / "homophones.txt").is_file()
+
+        # 附加自定义音素映射配套文件（如 漢字 -> かんじ）
+        pmap_src = tmp / "my_ja_phonetic.tsv"
+        pmap_src.write_text("桜\tさくら\n櫻\tさくら\n", encoding="utf-8")
+        ja_pack.voice_identifier = "oneCore|ja-JP"
+        ja_pack.voice_rate = 62
+        ja_pack = reg.save_pack(ja_pack, phonetic_source=pmap_src)
+        assert ja_pack.phonetic_map.get("桜") == "さくら" and ja_pack.phonetic_map.get("櫻") == "さくら"
+
+        # 同步到音素引擎：验证片假名折叠、同音配套表与音素映射配套表生效！
+        sync_custom_language_packs(reg.reload())
+        assert char_match_score("ア", "あ", language="ja") == 2.0
+        assert char_match_score("は", "わ", language="ja") == 1.75
+        assert char_match_score("桜", "櫻", language="ja") == 1.75
+        assert parse_voice_command("切换日语", following=True, registry=reg) == ("language", "ja")
+        assert "ja" in reg.language_choices()
+
+        # 韩文谚文初/中声母容错验证
+        assert char_match_score("한", "하", language="ko") >= 1.5
+
+        # 导出 .zip -> 删除 -> 再导入，校验全部配套文件完整还原
+        zip_out = tmp / "ja-pack.zip"
+        reg.export_pack("ja", zip_out)
+        assert zip_out.is_file()
+        assert reg.delete_pack("ja") is True and reg.get("ja") is None
+        reimported = reg.import_pack(zip_out)
+        assert reimported.code == "ja" and reimported.voice_identifier == "oneCore|ja-JP"
+        assert reimported.phonetic_map.get("桜") == "さくら" and len(reimported.equiv_groups) >= 3
+
+        # Sidecar 端自定义语言别名归一化与中英混读 Qwen 自动语言放开校验
+        profiles = reg.sidecar_profiles()
+        assert asr_mod.normalize_language("Japanese", "auto", profiles=profiles) == "ja"
+        assert asr_mod.normalize_language("jpn", "auto", profiles=profiles) == "ja"
+        # 恢复全局空自定义语言状态，防止污染其他测试
+        sync_custom_language_packs({})
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def check_exit_safety_guards():
     ctrl_src = (ADDON_PKG_PARENT / "voicePrompter" / "app" / "controller.py").read_text(encoding="utf-8")
     assert "Remove(" not in ctrl_src and ".Destroy(" not in ctrl_src
     assert "self.menu_view.detach()" in ctrl_src
     # 回归守卫：非模态对话框的 _on_close 必须直接 Destroy()，无 wx.SpinCtrlDouble，且多行框防短换行。
-    for dlg_name in ("settings_dialog.py", "recognition_center.py", "song_search_dialog.py"):
+    for dlg_name in ("settings_dialog.py", "recognition_center.py", "song_search_dialog.py", "language_packs_dialog.py"):
         dlg_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / dlg_name).read_text(encoding="utf-8")
         assert "self.Destroy()" in dlg_src, f"{dlg_name} 缺少 self.Destroy()"
         assert "wx.ID_CANCEL" not in dlg_src and "wx.ID_CLOSE" not in dlg_src, f"{dlg_name} 不应使用会触发 OnCloseWindow 循环的按钮 ID"
@@ -448,6 +515,7 @@ def main() -> int:
     check_voice_commands_and_rate()
     check_vad_and_sidecar_protocol()
     check_phase1_asr_enhancements()
+    check_phase2_language_packs_and_mixed_en()
     check_voice_host_ear_routing()
     check_exit_safety_guards()
     from tests.test_zero_to_deployed import run_all as run_zero_to_deployed

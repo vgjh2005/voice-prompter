@@ -11,7 +11,8 @@ from dataclasses import dataclass
 
 from ..config import MATCH_CONFIG, PROMPT_CONFIG
 from .document import TimedDocument, normalize_text
-from .phonetics import char_match_score
+from .language_packs import get_registry
+from .phonetics import canonicalize_for_language, char_match_score
 
 
 @dataclass(frozen=True)
@@ -161,7 +162,8 @@ class HybridMatcher:
         for idx in range(start, stop):
             expected = document.utterances[idx].normalized
             if expected:
-                candidates.append(compare(expected, actual, idx, language=language, phonetic=phonetic))
+                exp_canon = canonicalize_for_language(expected, language) if phonetic else expected
+                candidates.append(compare(exp_canon, actual, idx, language=language, phonetic=phonetic))
         if not candidates:
             return None
         return max(candidates, key=lambda item: self._score_evidence(document, item))
@@ -180,7 +182,8 @@ class HybridMatcher:
             self._tracked_index = document.index
             self._sentence_history = ""
 
-        actual = normalize_text(text)[-MATCH_CONFIG["maxRecognizedChars"]:]
+        actual_raw = normalize_text(text)[-MATCH_CONFIG["maxRecognizedChars"]:]
+        actual = canonicalize_for_language(actual_raw, language) if phonetic else actual_raw
         combined = self._merge_history(self._sentence_history, actual)
         direct_ev = self._best_normalized(document, actual, language, phonetic)
         combined_ev = (
@@ -195,7 +198,11 @@ class HybridMatcher:
         else:
             evidence = direct_ev
 
-        base = MATCH_CONFIG["thresholds"]["yue" if language == "yue" else "zh"]
+        pack = get_registry().get(language)
+        if pack is not None and pack.thresholds:
+            base = pack.thresholds
+        else:
+            base = MATCH_CONFIG["thresholds"]["yue" if language == "yue" else "zh"]
         offset = MATCH_CONFIG["presetOffsets"].get(preset, 0.0)
         # 弹唱/清唱模式下自动略微放宽容错，减少乐器伴奏干扰带来的漏跳。
         mode_offset = -0.03 if document.mode == "singing_live" else 0.0

@@ -113,7 +113,7 @@ class LocalLyricsLibrary:
         norm_query = normalize_text(query)
         if not norm_query or not self.directory.is_dir():
             return []
-        query_py = text_to_pinyin_key(norm_query)
+        query_py = text_to_pinyin_key(norm_query, language=language)
         scored: list[SongCandidate] = []
 
         for item in self.list_songs():
@@ -125,7 +125,7 @@ class LocalLyricsLibrary:
             if norm_query in title_norm or (title_norm and title_norm in norm_query):
                 best_score = max(best_score, 0.96 if item.has_lrc else 0.90)
             else:
-                title_py = text_to_pinyin_key(title_norm)
+                title_py = text_to_pinyin_key(title_norm, language=language)
                 if query_py and title_py and query_py in title_py:
                     best_score = max(best_score, 0.88)
 

@@ -46,6 +46,7 @@ class SidecarServer:
         self._microphone = "released"
         self._actual_tier = "low"
         self._language = "auto"
+        self._language_profiles: dict[str, dict] = {}
         self._context_text = ""
         self._context_biasing = True
         self._filter_non_speech = True
@@ -178,6 +179,8 @@ class SidecarServer:
             if self._shutdown.is_set() or session_id != self._session_id:
                 return
             self._language = cfg.get("language", "auto")
+            if isinstance(cfg.get("languageProfiles"), dict):
+                self._language_profiles = dict(cfg["languageProfiles"])
             self._vad_mode = cfg.get("vadMode", "adaptive")
             self._context_text = str(cfg.get("context") or "")
             if "contextBiasing" in cfg:
@@ -246,7 +249,12 @@ class SidecarServer:
             ctx = self._context_text if self._context_biasing else ""
             t0 = time.monotonic()
             try:
-                result = asr.transcribe(normalize_gain_for_asr(window), language=self._language, context=ctx)
+                result = asr.transcribe(
+                    normalize_gain_for_asr(window),
+                    language=self._language,
+                    context=ctx,
+                    language_profiles=self._language_profiles,
+                )
             except Exception as exc:
                 self.writer.send("error", session=session_id, code="asr", fatal=False, message=f"识别异常：{exc}")
                 continue
@@ -336,7 +344,11 @@ class SidecarServer:
                 pcm = np.concatenate(chunks)
                 rms = float(np.sqrt(np.mean(pcm * pcm)))
                 peak = float(np.max(np.abs(pcm)))
-                res = self._asr.transcribe(pcm, language=self._test_config.get("language", "auto")) if self._asr else None
+                res = self._asr.transcribe(
+                    pcm,
+                    language=self._test_config.get("language", "auto"),
+                    language_profiles=self._test_config.get("languageProfiles") or self._language_profiles,
+                ) if self._asr else None
                 text = res.text if res else ""
                 lang = res.language if res else "unknown"
                 msg = f"采集与识别成功（识别文本：{text}）" if text else "已采集到音频，但未识别出清晰文字，请检查话筒距离或音量"
@@ -510,7 +522,11 @@ class SidecarServer:
                 asr_lang = "zh" if (req_lang == "auto" and self._actual_tier == "low") else req_lang
 
                 def run_asr():
-                    return self._asr.transcribe(norm_pcm, language=asr_lang) if self._asr else None
+                    return self._asr.transcribe(
+                        norm_pcm,
+                        language=asr_lang,
+                        language_profiles=self._sing_config.get("languageProfiles") or self._language_profiles,
+                    ) if self._asr else None
 
                 def run_acr():
                     if not has_acr:
@@ -629,6 +645,8 @@ class SidecarServer:
             cfg = cmd.get("config") or {}
             if "language" in cfg:
                 self._language = str(cfg["language"] or "auto")
+            if isinstance(cfg.get("languageProfiles"), dict):
+                self._language_profiles = dict(cfg["languageProfiles"])
             if "vadMode" in cfg:
                 self._vad_mode = str(cfg["vadMode"])
                 if self._vad is not None:

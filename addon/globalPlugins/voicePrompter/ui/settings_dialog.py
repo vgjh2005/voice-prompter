@@ -157,8 +157,11 @@ class SettingsDialog(wx.Dialog):
         self._mode_keys, mode_labels = _choice_keys(MODE_LABELS)
         self.mode_choice = self._add_choice(helper, "默认工作模式(&M)：", mode_labels, self._mode_keys, settings.get("mode"))
 
-        self._lang_keys, lang_labels = _choice_keys(LANGUAGE_LABELS)
+        self._lang_keys, lang_labels = _choice_keys(self._ctrl.language_packs.language_choices())
         self.lang_choice = self._add_choice(helper, "识别语言(&L)：", lang_labels, self._lang_keys, settings.get("language"))
+
+        lang_mgr_btn = helper.addItem(wx.Button(page, label="管理扩展语言与配套文件（自定义语言/同音表/音素表/专属音色）(&A)…"))
+        lang_mgr_btn.Bind(wx.EVT_BUTTON, lambda _e: self._ctrl.open_language_packs(parent=self, on_changed=self._refresh_language_choices))
 
         self._preset_keys, preset_labels = _choice_keys(PRESET_LABELS)
         self.preset_choice = self._add_choice(helper, "匹配容错预设(&P)：", preset_labels, self._preset_keys, settings.get("matchPreset"))
@@ -282,6 +285,9 @@ class SettingsDialog(wx.Dialog):
         self.ear_choice = self._add_choice(out_helper, "单耳耳返声道(&E)：", ear_labels, self._ear_keys, settings.get("promptEarChannel"))
         helper.addItem(out_box, flag=wx.EXPAND)
 
+        ext_voice_btn = helper.addItem(wx.Button(page, label="配置扩展语言的专属提词语音与配套文件(&L)…"))
+        ext_voice_btn.Bind(wx.EVT_BUTTON, lambda _e: self._ctrl.open_language_packs(parent=self, on_changed=self._refresh_language_choices))
+
         outer = wx.BoxSizer(wx.VERTICAL)
         outer.Add(helper.sizer, 1, wx.EXPAND | wx.ALL, 12)
         page.SetSizer(outer)
@@ -330,6 +336,15 @@ class SettingsDialog(wx.Dialog):
         driver_choice.Bind(wx.EVT_CHOICE, lambda _e, c=controls: self._load_voices_for_controls(c))
         preview_btn.Bind(wx.EVT_BUTTON, lambda _e, c=controls: self._preview_voice(c))
         return controls
+
+    def _refresh_language_choices(self) -> None:
+        if self._closed:
+            return
+        cur = self._pick_key(self.lang_choice, self._lang_keys, settings.get("language"))
+        self._lang_keys, lang_labels = _choice_keys(self._ctrl.language_packs.language_choices())
+        self.lang_choice.Set(lang_labels)
+        idx = self._lang_keys.index(cur) if cur in self._lang_keys else 0
+        self.lang_choice.SetSelection(idx)
 
     def _load_initial_voices(self) -> None:
         self._load_voices_for_controls(self.zh_controls)

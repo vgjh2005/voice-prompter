@@ -55,6 +55,7 @@ SPEC = {
     "promptOutputDevice": f'string(default="{DEFAULTS["promptOutputDevice"]}")',
     "promptEarChannel": f'string(default="{DEFAULTS["promptEarChannel"]}")',
     "modelDirectory": 'string(default="")',
+    "languagesDirectory": 'string(default="")',
     "recognizerRuntimeDirectory": 'string(default="")',
     "documentDirectory": 'string(default="")',
     "downloadMirror": f'string(default="{DEFAULTS["downloadMirror"]}")',
@@ -86,7 +87,7 @@ def get(key: str, default=None):
             value = _resolve_default(key) if default is None else default
     else:
         value = _FALLBACK_STORE.get(key, _resolve_default(key) if default is None else default)
-    if key in {"modelDirectory", "lyricsDirectory"} and not value:
+    if key in {"modelDirectory", "lyricsDirectory", "languagesDirectory"} and not value:
         return DEFAULTS[key]
     if key == "tier" and str(value or "").strip().lower() == "whisper":
         return "auto"

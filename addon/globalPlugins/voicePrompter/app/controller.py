@@ -40,7 +40,9 @@ from ..config import (
 )
 from ..core.document import DocumentError, TimedDocument, load_text_file
 from ..core.language import LanguageTracker, parse_voice_command
+from ..core.language_packs import get_registry
 from ..core.matcher import HybridMatcher
+from ..core.phonetics import sync_custom_language_packs
 from ..core.rate import SpeakingRateFollower
 from ..core.scheduler import LookaheadScheduler, SpeechDurationEstimator, format_prompt_text
 from ..core.state import AppStateStore
@@ -69,17 +71,20 @@ class PrompterController:
 
         # 核心纯 Python 状态与算法引擎
         self.store = AppStateStore()
+        self.language_packs = get_registry()
+        self.language_packs.set_directory(settings.get("languagesDirectory"))
+        sync_custom_language_packs(self.language_packs.reload())
         self.document: TimedDocument | None = None
         self.matcher = HybridMatcher()
-        self.language = LanguageTracker(settings.get("language"))
+        self.language = LanguageTracker(settings.get("language"), registry=self.language_packs)
         self.rate_follower = SpeakingRateFollower()
         self.duration_estimator = SpeechDurationEstimator()
         self.scheduler = LookaheadScheduler(self.duration_estimator)
         self.lyrics_library = LocalLyricsLibrary(settings.get("lyricsDirectory"))
 
-        # 共享独立语音宿主池（按 driver + output_device 复用单进程，异步预热、近 0ms 发声）
+        # 共享独立语音宿主池（按 driver + output_device 复用单进程，异步预热、近 0ms 发声；支持任意扩展语言独立音色）
         self.voice = VoiceRouter(
-            voice_getter=lambda lang: settings.get("promptVoiceYue" if lang == "yue" else "promptVoice") or "",
+            voice_getter=self._resolve_voice_for_lang,
             device_getter=lambda: settings.get("promptOutputDevice") or "default",
             ear_getter=lambda: settings.get("promptEarChannel") or "both",
         )
@@ -121,6 +126,7 @@ class PrompterController:
         self._settings_dialog = None
         self._center_dialog = None
         self._song_dialog = None
+        self._lang_dialog = None
         self._modal_open = False
         self._pending_timers: list = []
         self._bootstrap_cancel = None
@@ -477,6 +483,7 @@ class PrompterController:
         return {
             "tier": settings.get("tier"),
             "language": self.language.language if self.language.locked else "auto",
+            "languageProfiles": self.language_packs.sidecar_profiles(),
             "audioBackend": backend,
             "wasapiDevice": settings.get("wasapiDevice"),
             "asioDevice": settings.get("asioDevice"),
@@ -1074,7 +1081,7 @@ class PrompterController:
                 self._send_language_config()
                 self.rate_follower.reset()
                 self._sync_store_basics()
-                self.announce(f"已自动锁定{'粤语' if self.language.language == 'yue' else '普通话'}")
+                self.announce(f"已自动锁定{self.language_packs.display_name(self.language.language)}")
 
         if protected:
             self.rate_follower.note_timing(now, False, True)
@@ -1322,7 +1329,40 @@ class PrompterController:
         self._send_context_update()
         self._speak_prompt_text(f"第 {number} 句。{self.document.current.text}")
 
-    # ---------- 语言与独立播报 ----------
+    # ---------- 语言、扩展语言包与独立播报 ----------
+    def _resolve_voice_for_lang(self, lang: str) -> str:
+        if lang == "yue":
+            return settings.get("promptVoiceYue") or ""
+        if lang == "zh":
+            return settings.get("promptVoice") or ""
+        pack = self.language_packs.get(lang)
+        if pack is not None and pack.voice_identifier:
+            return pack.voice_identifier
+        return settings.get("promptVoice") or ""
+
+    def reload_language_packs(self) -> None:
+        sync_custom_language_packs(self.language_packs.reload())
+        if self.language.mode != "auto" and self.language_packs.get(self.language.mode) is None:
+            self.language.set_auto()
+        self._send_language_config()
+        self._sync_store_basics()
+        for pack in self.language_packs.custom_packs():
+            if pack.voice_identifier:
+                self.voice.prepare_async(pack.code)
+
+    def open_language_packs(self, parent=None, on_changed=None) -> None:
+        if self._alive(self._lang_dialog):
+            self._lang_dialog.Raise()
+            self._lang_dialog.Show()
+            return
+        from ..ui.language_packs_dialog import LanguagePacksDialog
+        self._lang_dialog = LanguagePacksDialog(parent or gui.mainFrame, self, on_changed=on_changed)
+        self._lang_dialog.Show()
+
+    def on_language_packs_closed(self, dialog) -> None:
+        if self._lang_dialog is dialog:
+            self._lang_dialog = None
+
     def set_language(self, value: str) -> None:
         if value == "status":
             self.announce(f"当前语言：{self.language.status()}")
@@ -1332,7 +1372,7 @@ class PrompterController:
             self.announce("已恢复自动识别语言")
         else:
             self.language.set_manual(value)
-            self.announce(f"已强制设为{'粤语' if value == 'yue' else '普通话'}")
+            self.announce(f"已强制设为{self.language_packs.display_name(self.language.language)}")
         self._send_language_config()
         self.rate_follower.reset()
         self._sync_store_basics()
@@ -1340,22 +1380,47 @@ class PrompterController:
     def _send_language_config(self) -> None:
         if self._sidecar and self._sidecar.running:
             lang = self.language.language if self.language.locked else "auto"
-            self._sidecar.send(make_command("configure", session=self._session_id, config={"language": lang}))
+            self._sidecar.send(
+                make_command(
+                    "configure",
+                    session=self._session_id,
+                    config={
+                        "language": lang,
+                        "languageProfiles": self.language_packs.sidecar_profiles(),
+                    },
+                )
+            )
 
     def _voice_language(self) -> str:
-        return "yue" if self.language.language == "yue" else "zh"
+        return self.language.language or "zh"
 
     def _prosody(self, lang: str) -> dict:
-        suf = "Yue" if lang == "yue" else ""
+        if lang == "yue":
+            return {
+                "rate": int(settings.get("promptRateYue")),
+                "pitch": int(settings.get("promptPitchYue")),
+                "volume": int(settings.get("promptVolumeYue")),
+            }
+        if lang != "zh":
+            pack = self.language_packs.get(lang)
+            if pack is not None and pack.voice_identifier:
+                return {
+                    "rate": int(pack.voice_rate),
+                    "pitch": int(pack.voice_pitch),
+                    "volume": int(pack.voice_volume),
+                }
         return {
-            "rate": int(settings.get("promptRate" + suf)),
-            "pitch": int(settings.get("promptPitch" + suf)),
-            "volume": int(settings.get("promptVolume" + suf)),
+            "rate": int(settings.get("promptRate")),
+            "pitch": int(settings.get("promptPitch")),
+            "volume": int(settings.get("promptVolume")),
         }
 
     def _warm_voices(self) -> None:
         self.voice.prepare_async("zh")
         self.voice.prepare_async("yue")
+        for pack in self.language_packs.custom_packs():
+            if pack.voice_identifier:
+                self.voice.prepare_async(pack.code)
 
     def _cancel_prompt(self) -> None:
         self._speech_token += 1

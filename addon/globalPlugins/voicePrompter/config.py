@@ -33,9 +33,9 @@ DOWNLOAD_MIRROR_LABELS = {
 }
 
 LANGUAGE_LABELS = {
-    "auto": "自动识别（普通话/粤语）",
-    "zh": "普通话",
-    "yue": "粤语",
+    "auto": "自动识别（普通话/粤语，默认允许混英语）",
+    "zh": "普通话（默认允许混英语）",
+    "yue": "粤语（默认允许混英语）",
 }
 
 TIMING_LABELS = {
@@ -80,6 +80,7 @@ MICROPHONE_LABELS = {
 DEFAULT_DATA_ROOT = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VoicePrompterV2"
 DEFAULT_MODEL_DIR = str(DEFAULT_DATA_ROOT / "models")
 DEFAULT_LYRICS_DIR = str(DEFAULT_DATA_ROOT / "lyrics")
+DEFAULT_LANGUAGES_DIR = str(DEFAULT_DATA_ROOT / "languages")
 DEFAULT_RUNTIME_DIR = ""
 
 DEFAULTS = {
@@ -132,8 +133,9 @@ DEFAULTS = {
     "promptOutputDevice": "default",    # 独立输出设备（默认跟随 NVDA 或指定耳机/副声卡）
     "promptEarChannel": "both",         # both / left / right
 
-    # 模型与运行环境
+    # 模型、语言包与运行环境
     "modelDirectory": DEFAULT_MODEL_DIR,
+    "languagesDirectory": DEFAULT_LANGUAGES_DIR,
     "recognizerRuntimeDirectory": DEFAULT_RUNTIME_DIR,
     "documentDirectory": "",
     "downloadMirror": "cn_direct",
