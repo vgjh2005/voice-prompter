@@ -206,7 +206,7 @@ def check_voice_commands_and_rate():
 
 def check_vad_and_sidecar_protocol():
     import numpy as np
-    from sidecar.vad import AdaptiveVAD, normalize_gain_for_asr, prepare_singing_clip_for_asr
+    from sidecar.vad import AdaptiveVAD, NeuralVAD, create_vad, normalize_gain_for_asr, prepare_singing_clip_for_asr
     vad = AdaptiveVAD(16000, mode="adaptive")
     silence = np.zeros(8000, dtype=np.float32)
     assert not vad.is_voice_active(silence)
@@ -214,6 +214,11 @@ def check_vad_and_sidecar_protocol():
     # 模拟专业低增益声卡（如 RME Fireface UCX，RMS 仅约 0.005）也必须稳定检出并自动增益归一化！
     quiet_voice = (0.006 * np.sin(2 * np.pi * 600.0 * t) + 0.003 * np.sin(2 * np.pi * 1200.0 * t)).astype(np.float32)
     assert vad.is_voice_active(quiet_voice), "低电平专业声卡人声应被 AdaptiveVAD 检出"
+    # 神经网络 VAD 缺失模型时必须无缝回退到 AdaptiveVAD，且仍能检出人声
+    fb_vad = create_vad(16000, mode="neural", model_dir=str(ROOT / ".nonexistent_vad_dir"))
+    assert isinstance(fb_vad, AdaptiveVAD) and fb_vad.is_voice_active(quiet_voice)
+    nv_missing = NeuralVAD(ROOT / ".nonexistent_vad_dir" / "silero_vad_v5.onnx")
+    assert nv_missing.using_neural is False and nv_missing.is_voice_active(quiet_voice)
     boosted = normalize_gain_for_asr(quiet_voice)
     assert float(np.max(np.abs(boosted))) > 0.10, "低电平音频应自动增益归一化"
     # 听唱前后长静音裁剪：2s静音 + 0.5s声音 + 2.5s静音 -> 裁剪后应大幅缩短并保留有效人声

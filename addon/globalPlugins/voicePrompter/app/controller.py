@@ -1754,8 +1754,8 @@ class PrompterController:
             rec_tiers = ["medium"]
             rec_note = f"检测到本机显卡 {hw_name}（{hw_vram:.1f} GiB），硬件推荐平衡档（Qwen3-ASR 0.6B）；"
         else:
-            rec_tiers = ["low"]
-            rec_note = "未检测到 4 GiB 以上独显，硬件推荐轻量档；"
+            rec_tiers = ["low", "vad_neural"]
+            rec_note = "未检测到 4 GiB 以上独显，硬件推荐轻量档与神经网络 VAD；"
         return {
             "python": "",
             "pythonVersion": "",
@@ -1956,7 +1956,7 @@ class PrompterController:
         mirror: str | None = None,
     ) -> None:
         """保存页面当前目录与下载源配置；目标目录无 Python 时自动从零搭建独立 Python 3.13.5 + pip，再启动多选一键智能部署。"""
-        valid_tiers = {"low", "firered", "medium", "high"}
+        valid_tiers = {"low", "firered", "vad_neural", "medium", "high"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
             self.announce("请先至少勾选一个需要使用的识别模型")
@@ -2054,7 +2054,7 @@ class PrompterController:
         threading.Thread(target=worker, name="VP2WipeRuntimeDir", daemon=True).start()
 
     def delete_models(self, tiers: list[str], model_dir: str, runtime_dir: str) -> None:
-        valid_tiers = {"low", "firered", "medium", "high"}
+        valid_tiers = {"low", "firered", "vad_neural", "medium", "high"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
             self.announce("请先勾选要删除的模型")

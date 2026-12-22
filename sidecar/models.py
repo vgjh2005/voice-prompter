@@ -99,6 +99,7 @@ class ModelStore:
             "displayName": info["displayName"],
             "version": info["version"],
             "runtime": info["runtime"],
+            "kind": info.get("kind", "asr"),
             "runtimeReady": runtime_available(info["runtime"]),
             "valid": valid,
             "path": str(folder),
@@ -152,7 +153,9 @@ class ModelStore:
             req = "auto"
         if req != "auto":
             st = statuses.get(req)
-            if not st or not st["valid"]:
+            if not st or st.get("kind", "asr") != "asr":
+                raise RuntimeError(f"档位 {req} 不是语音识别模型，无法作为主识别引擎加载")
+            if not st["valid"]:
                 raise RuntimeError(f"所选档位 {req} 的模型尚未就绪（{(st or {}).get('reason', '未下载')}）")
             if not st["runtimeReady"]:
                 raise RuntimeError(f"所选档位 {req} 的运行库（{st['runtime']}）未安装")

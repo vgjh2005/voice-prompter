@@ -43,16 +43,18 @@ CN_PYPI_HOST = "pypi.tuna.tsinghua.edu.cn"
 CUDA_TAG = "cu126"
 DEFAULT_WHEEL_CACHE = DEFAULT_DATA_ROOT / "wheel-cache"
 
-TIER_ORDER = ("low", "firered", "medium", "high")
+TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high")
 TIER_RUNTIME_KIND = {
     "low": "sensevoice",
     "firered": "firered",
+    "vad_neural": "sherpa",
     "medium": "qwen",
     "high": "qwen",
 }
 TIER_DISPLAY_SHORT = {
     "low": "轻量档",
     "firered": "FireRedASR",
+    "vad_neural": "神经网络 VAD",
     "medium": "平衡档",
     "high": "高精度档",
 }
@@ -267,8 +269,8 @@ def recommend_tiers_for_hardware(rt_status: dict | None, models_info: dict | Non
         tiers = ["medium"]
         reason = f"检测到 {gpu.get('name') or 'NVIDIA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选平衡档（Qwen3-ASR 0.6B）{rt_note}。"
     else:
-        tiers = ["low"]
-        reason = "未检测到 4 GiB 以上 NVIDIA 独显，硬件推荐勾选轻量档（SenseVoiceSmall Q8，纯 CPU 流畅且免装 CUDA 运行库）；追求中文唱歌更高精度可加选 FireRedASR。"
+        tiers = ["low", "vad_neural"]
+        reason = "未检测到 4 GiB 以上 NVIDIA 独显，硬件推荐勾选轻量档（SenseVoiceSmall Q8）与 2.2 MB 神经网络 VAD（纯 CPU 流畅且免装 CUDA 运行库）；追求中文唱歌更高精度可加选 FireRedASR。"
 
     models = models_info or {}
     est_bytes = sum(int((models.get(t) or {}).get("totalBytes") or 0) for t in tiers if not (models.get(t) or {}).get("valid"))

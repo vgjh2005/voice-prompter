@@ -441,9 +441,10 @@ class SettingsDialog(wx.Dialog):
         self.asio_panel_btn = helper.addItem(wx.Button(page, label="打开 ASIO 驱动控制面板(&P)"))
         self.asio_panel_btn.Bind(wx.EVT_BUTTON, self._on_asio_panel)
 
-        self._vad_keys = ["adaptive", "speech", "off"]
+        self._vad_keys = ["neural", "adaptive", "speech", "off"]
         vad_labels = [
-            "自适应防伴奏底噪（推荐，兼容弹唱与专业声卡）",
+            "神经网络人声检测 Silero VAD v5（抗强伴奏/弹唱推荐，未下载时自动回退自适应）",
+            "自适应防伴奏底噪（零依赖，兼容弹唱与专业声卡）",
             "严格人声静音门控（适合安静演讲）",
             "关闭门控（持续送入识别）",
         ]

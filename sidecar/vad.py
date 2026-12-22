@@ -1,13 +1,15 @@
-"""轻量级自适应人声活动检测（Adaptive VAD），兼顾清唱/演讲静音门控与弹唱乐器底噪。
+"""人声活动检测（Adaptive NumPy VAD + 可选 Silero VAD v5 神经网络检测），兼顾清唱/演讲静音门控与强伴奏弹唱。
 
 设计要点：
-- 纯 NumPy 实现，零额外大模型下载依赖，单帧计算 < 0.05ms；
 - `off`: 不做门控，全部音频均送入识别；
-- `speech`: 严格能量 + 语音频段（300Hz~3400Hz）能量比门控，静音/呼吸声直接跳过；
-- `adaptive`（推荐，兼容弹唱）：持续跟踪背景噪声/乐器扫弦底噪基线，只在存在明显人声共振频段
-  能量抬升或足够语音动态时触发识别，同时保留 0.8s 拖尾防截断尾音。
+- `speech`: 严格能量 + 语音频段（220Hz~3800Hz）能量比门控，静音/呼吸声直接跳过；
+- `adaptive`（零依赖保底，兼容弹唱）：纯 NumPy 实现，持续跟踪背景噪声/乐器底噪基线；
+- `neural`（强伴奏/弹唱推荐）：复用已安装的 `sherpa-onnx` 加载 2.2 MB `silero_vad_v5.onnx`，
+  精准分离人声与吉他/钢琴/鼓点前奏；若未安装 `sherpa-onnx` 或未下载模型，自动无缝回退到 `adaptive`。
 """
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 
@@ -16,6 +18,7 @@ class AdaptiveVAD:
     def __init__(self, sample_rate: int = 16000, mode: str = "adaptive"):
         self.sample_rate = sample_rate
         self.mode = mode if mode in {"off", "speech", "adaptive"} else "adaptive"
+        self.backend = "adaptive_numpy"
         self._noise_floor = 0.0018
         self._hangover_frames = 0
 
@@ -67,8 +70,114 @@ class AdaptiveVAD:
         return False
 
 
+class NeuralVAD:
+    """基于 sherpa-onnx Silero VAD v5 的轻量神经网络人声检测器（异常或缺失模型时自动回退 AdaptiveVAD）。"""
+
+    def __init__(self, model_path: str | Path, sample_rate: int = 16000, threshold: float = 0.42):
+        self.sample_rate = sample_rate
+        self.mode = "neural"
+        self.backend = "silero_onnx"
+        self._fallback = AdaptiveVAD(sample_rate=sample_rate, mode="adaptive")
+        self._window_size = 512
+        self._hangover_frames = 0
+        self._detector = None
+        self._model_path = Path(model_path)
+        self._init_detector(threshold)
+
+    def _init_detector(self, threshold: float) -> None:
+        if not self._model_path.is_file():
+            self.backend = "adaptive_fallback"
+            return
+        try:
+            import sherpa_onnx
+            cfg = sherpa_onnx.VadModelConfig()
+            cfg.silero_vad.model = str(self._model_path)
+            cfg.silero_vad.threshold = float(threshold)
+            cfg.silero_vad.min_silence_duration = 0.25
+            cfg.silero_vad.min_speech_duration = 0.12
+            cfg.silero_vad.window_size = self._window_size
+            cfg.sample_rate = self.sample_rate
+            cfg.num_threads = 1
+            cfg.debug = False
+            self._detector = sherpa_onnx.VoiceActivityDetector(cfg, buffer_size_in_seconds=10)
+        except Exception:
+            self._detector = None
+            self.backend = "adaptive_fallback"
+
+    @property
+    def using_neural(self) -> bool:
+        return self._detector is not None
+
+    def reset(self) -> None:
+        self._hangover_frames = 0
+        self._fallback.reset()
+        if self._detector is not None:
+            try:
+                self._detector.reset()
+            except Exception:
+                pass
+
+    def set_mode(self, mode: str) -> None:
+        self.mode = mode
+        if mode in {"off", "speech", "adaptive"}:
+            self._fallback.set_mode(mode)
+
+    def is_voice_active(self, pcm: np.ndarray) -> bool:
+        if self.mode == "off":
+            return True
+        if self.mode != "neural" or self._detector is None:
+            return self._fallback.is_voice_active(pcm)
+        if pcm is None or pcm.size < self._window_size:
+            return False
+        try:
+            # 对低电平专业声卡先做温和归一化，确保轻声清唱也能被 Silero VAD v5 准确检出。
+            samples = normalize_gain_for_asr(np.asarray(pcm, dtype=np.float32).reshape(-1))
+            self._detector.reset()
+            detected = False
+            step = self._window_size
+            for start in range(0, samples.size - step + 1, step):
+                self._detector.accept_waveform(samples[start:start + step])
+                if self._detector.is_speech_detected():
+                    detected = True
+            while not self._detector.empty():
+                self._detector.pop()
+                detected = True
+            if detected:
+                self._hangover_frames = 2
+                return True
+            if self._hangover_frames > 0:
+                self._hangover_frames -= 1
+                return True
+            return False
+        except Exception:
+            return self._fallback.is_voice_active(pcm)
+
+
+def resolve_neural_vad_model(model_dir: str | Path | None) -> Path | None:
+    if not model_dir:
+        return None
+    root = Path(model_dir)
+    for rel in ("vad_neural/silero_vad_v5.onnx", "vad_neural/silero_vad.onnx"):
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def create_vad(sample_rate: int = 16000, mode: str = "adaptive", model_dir: str | Path | None = None):
+    """创建 VAD 实例：mode='neural' 且模型+sherpa-onnx 就绪时返回 NeuralVAD，否则平滑回退 AdaptiveVAD。"""
+    if mode == "neural":
+        model_path = resolve_neural_vad_model(model_dir)
+        if model_path is not None:
+            vad = NeuralVAD(model_path, sample_rate=sample_rate)
+            if vad.using_neural:
+                return vad
+        return AdaptiveVAD(sample_rate=sample_rate, mode="adaptive")
+    return AdaptiveVAD(sample_rate=sample_rate, mode=mode)
+
+
 def normalize_gain_for_asr(pcm: np.ndarray) -> np.ndarray:
-    """对专业声卡低电平输入做安全峰值归一化（最大增益 18x），显著提升轻声说话/唱歌识别率。"""
+    """对专业声卡低电平输入做安全峰值归一化（最大增益 30x），显著提升轻声说话/唱歌识别率。"""
     arr = np.asarray(pcm, dtype=np.float32)
     if arr.size == 0:
         return arr

@@ -61,6 +61,7 @@ class SidecarServer:
         self._dedup = TextDeduplicator()
         self._vad = None
         self._vad_mode = "adaptive"
+        self._model_dir = DEFAULT_MODEL_DIR
         self._worker_thread: threading.Thread | None = None
         self._worker_stop = threading.Event()
 
@@ -160,10 +161,10 @@ class SidecarServer:
                 following=False, paused=False, microphone=self._microphone, tier=self._actual_tier,
             )
 
-    def _get_vad(self):
-        if self._vad is None:
-            from sidecar.vad import AdaptiveVAD
-            self._vad = AdaptiveVAD(SAMPLE_RATE, mode=self._vad_mode)
+    def _get_vad(self, *, force_recreate: bool = False):
+        if self._vad is None or force_recreate:
+            from sidecar.vad import create_vad
+            self._vad = create_vad(SAMPLE_RATE, mode=self._vad_mode, model_dir=self._model_dir)
         return self._vad
 
     def _start_following_async(self, session_id: int, cfg: dict) -> None:
@@ -181,14 +182,14 @@ class SidecarServer:
             self._language = cfg.get("language", "auto")
             if isinstance(cfg.get("languageProfiles"), dict):
                 self._language_profiles = dict(cfg["languageProfiles"])
+            self._model_dir = str(cfg.get("modelDirectory") or DEFAULT_MODEL_DIR)
             self._vad_mode = cfg.get("vadMode", "adaptive")
             self._context_text = str(cfg.get("context") or "")
             if "contextBiasing" in cfg:
                 self._context_biasing = bool(cfg.get("contextBiasing"))
             if "filterNonSpeechEvents" in cfg:
                 self._filter_non_speech = bool(cfg.get("filterNonSpeechEvents"))
-            vad = self._get_vad()
-            vad.set_mode(self._vad_mode)
+            vad = self._get_vad(force_recreate=True)
             self._dedup.reset()
             vad.reset()
             with self._buffer_lock:
@@ -647,10 +648,12 @@ class SidecarServer:
                 self._language = str(cfg["language"] or "auto")
             if isinstance(cfg.get("languageProfiles"), dict):
                 self._language_profiles = dict(cfg["languageProfiles"])
+            if "modelDirectory" in cfg and cfg["modelDirectory"]:
+                self._model_dir = str(cfg["modelDirectory"])
             if "vadMode" in cfg:
                 self._vad_mode = str(cfg["vadMode"])
-                if self._vad is not None:
-                    self._vad.set_mode(self._vad_mode)
+                self._vad = None
+                self._get_vad(force_recreate=True)
             if "context" in cfg:
                 self._context_text = str(cfg["context"] or "")
             if "contextBiasing" in cfg:

@@ -732,15 +732,15 @@ def test_five_recommendations_e2e():
     # 2) 4 档核心识别模型清单校验（已丢弃 OpenAI Whisper）+ FireRed 轻量依赖推算
     manifest = models_mod.load_manifest()
     assert "whisper" not in manifest, "OpenAI Whisper 档位应已彻底移除"
-    for t in ("low", "firered", "medium", "high"):
+    for t in ("low", "firered", "vad_neural", "medium", "high"):
         assert t in manifest and manifest[t]["files"]
         for fname, meta in manifest[t]["files"].items():
             assert int(meta["size"]) > 0 and len(str(meta["sha256"])) == 64, f"{t}/{fname} 清单不完整"
 
     empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "qwenReady": False, "fullReady": False, "diskFreeGiB": 50.0}
-    m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "medium", "high")}
-    p_fire = rt_mod.plan_smart_deployment(["firered"], empty_rt, m_none)
-    assert p_fire["runtimeProfiles"] == ["base", "sherpa"], f"FireRed 仅需 base+sherpa：{p_fire}"
+    m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "vad_neural", "medium", "high")}
+    p_fire = rt_mod.plan_smart_deployment(["firered", "vad_neural"], empty_rt, m_none)
+    assert p_fire["runtimeProfiles"] == ["base", "sherpa"], f"FireRed+VAD 仅需 base+sherpa：{p_fire}"
     p_combo = rt_mod.plan_smart_deployment(["firered", "medium"], empty_rt, m_none)
     assert p_combo["runtimeProfiles"] == ["base", "sherpa", "qwen"], f"FireRed+平衡需要 base+sherpa+qwen：{p_combo}"
 
@@ -779,7 +779,7 @@ def test_five_recommendations_e2e():
     rec_4g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "RTX 3050", "vramGiB": 4.0}, "diskFreeGiB": 100.0})
     assert rec_4g["tiers"] == ["medium"]
     rec_cpu = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "hardwareDetected": False, "vramGiB": 0.0}, "diskFreeGiB": 100.0})
-    assert rec_cpu["tiers"] == ["low"]
+    assert rec_cpu["tiers"] == ["low", "vad_neural"]
 
 
 def test_strict_runtime_isolation_and_standalone_bootstrap():
