@@ -1794,62 +1794,70 @@ class PrompterController:
         cancel_ev = self._bootstrap_cancel
 
         def worker():
-            if runtime_changed:
-                clear_runtime_cache()
-                if not self.store.state.is_active:
-                    self._close_sidecar()
-            sel = self.runtime_selection()
-            if not sel.ready and bootstrap_if_missing:
-                target = runtime_dir or sel.target_dir
-                def emit_status(msg: str):
-                    if self._alive(self._center_dialog):
-                        wx.CallAfter(self._center_dialog.show_deploy_progress, {"stage": "bootstrap", "message": msg})
-                if settings.get("announceDeployProgress"):
-                    wx.CallAfter(self.announce, f"目标目录尚无独立 Python，正在从零搭建 Python 3.13 运行环境到 {target}")
-                ok, info = bootstrap_standalone_python(
-                    target,
-                    mirror=active_mirror,
-                    on_status=emit_status,
-                    cancel_event=cancel_ev,
-                )
-                if info and self._alive(self._center_dialog):
-                    wx.CallAfter(self._center_dialog.append_deploy_log, info)
-                if not ok:
-                    wx.CallAfter(self._on_deploy_prep_failed, info)
-                    return
-                clear_runtime_cache()
-                if not self.store.state.is_active:
-                    self._close_sidecar()
+            try:
+                if runtime_changed:
+                    clear_runtime_cache()
+                    if not self.store.state.is_active:
+                        self._close_sidecar()
                 sel = self.runtime_selection()
+                if not sel.ready and bootstrap_if_missing:
+                    target = runtime_dir or sel.target_dir
+                    def emit_status(msg: str):
+                        if self._alive(self._center_dialog):
+                            wx.CallAfter(self._center_dialog.show_deploy_progress, {"stage": "bootstrap", "message": msg})
+                    if settings.get("announceDeployProgress"):
+                        wx.CallAfter(self.announce, f"目标目录尚无独立 Python，正在从零搭建 Python 3.13 运行环境到 {target}")
+                    ok, info = bootstrap_standalone_python(
+                        target,
+                        mirror=active_mirror,
+                        on_status=emit_status,
+                        cancel_event=cancel_ev,
+                    )
+                    if info and self._alive(self._center_dialog):
+                        wx.CallAfter(self._center_dialog.append_deploy_log, info)
+                    if not ok:
+                        wx.CallAfter(self._on_deploy_prep_failed, info)
+                        return
+                    clear_runtime_cache()
+                    if not self.store.state.is_active:
+                        self._close_sidecar()
+                    sel = self.runtime_selection()
 
-            if not sel.ready:
-                def finish_uninit():
+                if not sel.ready:
+                    def finish_uninit():
+                        if not self.ready:
+                            return
+                        if on_ready is not None:
+                            err = "；".join(sel.problems) or sel.sidecar.error or "识别运行环境尚未初始化"
+                            self._on_deploy_prep_failed(err)
+                            return
+                        if self._alive(self._center_dialog):
+                            self._center_dialog.show_runtime_status(self._offline_runtime_status(sel))
+                            self._center_dialog.show_models(self._offline_inspect_models(settings.get("modelDirectory")))
+                        if announce_change:
+                            self.announce("已切换到指定运行环境目录；该目录尚未初始化，点击一键智能部署将从零下载独立 Python 并搭建")
+                    wx.CallAfter(finish_uninit)
+                    return
+
+                def finish_on_ui():
                     if not self.ready:
                         return
                     if on_ready is not None:
-                        err = "；".join(sel.problems) or sel.sidecar.error or "识别运行环境尚未初始化"
-                        self._on_deploy_prep_failed(err)
-                        return
-                    if self._alive(self._center_dialog):
-                        self._center_dialog.show_runtime_status(self._offline_runtime_status(sel))
-                        self._center_dialog.show_models(self._offline_inspect_models(settings.get("modelDirectory")))
-                    if announce_change:
-                        self.announce("已切换到指定运行环境目录；该目录尚未初始化，点击一键智能部署将从零下载独立 Python 并搭建")
-                wx.CallAfter(finish_uninit)
-                return
+                        try:
+                            on_ready()
+                        except Exception as exc:
+                            log.error("Voice Prompter 部署回调执行失败", exc_info=True)
+                            self._on_deploy_prep_failed(str(exc))
+                    else:
+                        self.refresh_runtime_status()
+                        self.refresh_models(verify_hash=verify_hash)
+                        if announce_change:
+                            self.announce("目录已应用，正在检测新目录的运行环境与模型")
 
-            def finish_on_ui():
-                if not self.ready:
-                    return
-                if on_ready is not None:
-                    on_ready()
-                else:
-                    self.refresh_runtime_status()
-                    self.refresh_models(verify_hash=verify_hash)
-                    if announce_change:
-                        self.announce("目录已应用，正在检测新目录的运行环境与模型")
-
-            wx.CallAfter(finish_on_ui)
+                wx.CallAfter(finish_on_ui)
+            except Exception as exc:
+                log.error("Voice Prompter 准备运行环境线程异常", exc_info=True)
+                wx.CallAfter(self._on_deploy_prep_failed, f"准备运行环境异常：{exc}")
 
         threading.Thread(target=worker, name="VP2ApplyDeployDirs", daemon=True).start()
 
@@ -1877,16 +1885,20 @@ class PrompterController:
         self._deploy_announcer.reset()
 
         def launch():
-            if self._ensure_sidecar():
-                self._sidecar.send(
-                    make_command(
-                        "smartDeploy",
-                        request_id=self._next_request_id(),
-                        tiers=selected,
-                        modelDirectory=settings.get("modelDirectory"),
-                        mirror=active_mirror,
-                    )
+            if not self._ensure_sidecar():
+                self._on_deploy_prep_failed("识别后台未能启动，请检查运行环境目录或重试")
+                return
+            sent = self._sidecar.send(
+                make_command(
+                    "smartDeploy",
+                    request_id=self._next_request_id(),
+                    tiers=selected,
+                    modelDirectory=settings.get("modelDirectory"),
+                    mirror=active_mirror,
                 )
+            )
+            if not sent:
+                self._on_deploy_prep_failed("向识别后台发送部署指令失败，请重试")
 
         self.apply_deployment_directories(
             model_dir,
