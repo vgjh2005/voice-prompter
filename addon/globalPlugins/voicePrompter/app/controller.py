@@ -48,7 +48,14 @@ from ..core.state import AppStateStore
 from ..services.clipboard import ClipboardMonitor
 from ..services.lyrics_cache import LocalLyricsLibrary, SongCandidate
 from ..services.protocol import SidecarProtocol, make_command
-from ..services.runtime_env import bootstrap_standalone_python, clear_runtime_cache, resolve_runtime
+from ..services.runtime_env import (
+    DEFAULT_MANAGED_RUNTIME_DIR,
+    bootstrap_standalone_python,
+    check_wipe_safety,
+    clear_runtime_cache,
+    resolve_runtime,
+    wipe_runtime_directory,
+)
 from ..services.session import SessionStore
 from ..services.voice import VoiceRouter, split_voice
 from ..ui.command_layer import CommandLayerController
@@ -1873,6 +1880,57 @@ class PrompterController:
                 )
 
         self.apply_deployment_directories(model_dir, runtime_dir, on_ready=launch)
+
+    def check_runtime_wipe_target(self, runtime_dir: str) -> tuple[bool, str]:
+        target = (runtime_dir or "").strip() or str(DEFAULT_MANAGED_RUNTIME_DIR)
+        return check_wipe_safety(target)
+
+    def wipe_runtime_env(self, model_dir: str, runtime_dir: str) -> None:
+        """先安全关闭 Sidecar 释放全部 python/dll 句柄，再彻底清空独立运行环境目录为空文件夹。"""
+        if self.store.state.is_active:
+            self.announce("请先停止跟随，再清空运行环境目录")
+            return
+        model_dir = (model_dir or "").strip()
+        runtime_dir = (runtime_dir or "").strip()
+        target = runtime_dir or str(DEFAULT_MANAGED_RUNTIME_DIR)
+        ok_safe, info_safe = check_wipe_safety(target)
+        if not ok_safe:
+            if self._alive(self._center_dialog):
+                self._center_dialog.show_deploy_error(info_safe)
+            self.announce(info_safe)
+            return
+
+        if model_dir != (settings.get("modelDirectory") or "").strip():
+            settings.update({"modelDirectory": model_dir})
+        if runtime_dir != (settings.get("recognizerRuntimeDirectory") or "").strip():
+            settings.update({"recognizerRuntimeDirectory": runtime_dir})
+
+        import threading
+        if self._bootstrap_cancel is not None:
+            self._bootstrap_cancel.set()
+
+        def worker():
+            self._close_sidecar()
+            time.sleep(0.35)
+            ok, freed, msg = wipe_runtime_directory(info_safe)
+            clear_runtime_cache()
+            sel = self.runtime_selection()
+
+            def finish_on_ui():
+                if not self.ready:
+                    return
+                if self._alive(self._center_dialog):
+                    if ok:
+                        self._center_dialog.show_runtime_status(self._offline_runtime_status(sel))
+                        self._center_dialog.show_models(self._offline_inspect_models(settings.get("modelDirectory")))
+                        self._center_dialog.show_task_finished(msg)
+                    else:
+                        self._center_dialog.show_deploy_error(msg)
+                self.announce(msg)
+
+            wx.CallAfter(finish_on_ui)
+
+        threading.Thread(target=worker, name="VP2WipeRuntimeDir", daemon=True).start()
 
     def delete_models(self, tiers: list[str], model_dir: str, runtime_dir: str) -> None:
         valid_tiers = {"low", "firered", "whisper", "medium", "high"}

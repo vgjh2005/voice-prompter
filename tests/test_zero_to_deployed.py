@@ -856,6 +856,17 @@ def test_strict_runtime_isolation_and_standalone_bootstrap():
         assert rt_src.count("stdin=subprocess.DEVNULL") >= 2, "runtime_manager.py 子进程必须传 stdin=subprocess.DEVNULL"
         smtc_src = (ROOT / "sidecar" / "smtc_sync.py").read_text(encoding="utf-8")
         assert "stdin=subprocess.DEVNULL" in smtc_src, "smtc_sync.py 子进程必须传 stdin=subprocess.DEVNULL"
+
+        # 验证运行环境目录清空安全护栏与彻底还原为空文件夹
+        assert re_mod.check_wipe_safety("C:\\")[0] is False
+        assert re_mod.check_wipe_safety(str(Path.home()))[0] is False
+        assert re_mod.check_wipe_safety(str(Path.home() / "miniconda3"))[0] is False
+        wipe_dir = tmp / "wipe-me"
+        (wipe_dir / "Lib" / "site-packages").mkdir(parents=True)
+        (wipe_dir / "python.exe").write_bytes(b"p" * 1024)
+        (wipe_dir / "Lib" / "site-packages" / "pkg.py").write_bytes(b"q" * 2048)
+        ok_w, freed_w, _msg_w = re_mod.wipe_runtime_directory(str(wipe_dir))
+        assert ok_w is True and freed_w == 3072 and wipe_dir.is_dir() and list(wipe_dir.iterdir()) == []
     finally:
         re_mod.clear_runtime_cache()
         shutil.rmtree(tmp, ignore_errors=True)

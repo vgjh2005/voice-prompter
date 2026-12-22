@@ -225,7 +225,7 @@ class RecognitionCenterDialog(wx.Dialog):
         menu = wx.Menu()
         busy = self._deploying
         cache_mb = (self._runtime.get("wheelCacheBytes") or 0) / (1024 * 1024)
-        cache_label = f"清理安装缓存与临时分片（当前 {cache_mb:.0f} MB）(&U)…" if cache_mb >= 1.0 else "清理安装缓存与临时分片(&U)…"
+        cache_label = f"清理安装缓存与临时分片（当前 {cache_mb:.0f} MB，不删已装环境）(&U)…" if cache_mb >= 1.0 else "清理安装缓存与临时分片（不删已装环境）(&U)…"
 
         def add_item(label: str, handler, enabled: bool = True):
             item = menu.Append(wx.ID_ANY, label)
@@ -241,6 +241,7 @@ class RecognitionCenterDialog(wx.Dialog):
         menu.AppendSeparator()
         add_item("删除已勾选的本地模型(&K)…", self._on_delete_selected_models, enabled=not busy)
         add_item(cache_label, self._on_clear_cache, enabled=not busy)
+        add_item("清空独立运行环境目录（还原为空文件夹）(&W)…", self._on_wipe_runtime_dir, enabled=not busy)
 
         try:
             self.other_btn.PopupMenu(menu)
@@ -451,6 +452,26 @@ class RecognitionCenterDialog(wx.Dialog):
             return
         self._set_progress("正在清理安装缓存与临时分片…")
         self._ctrl.clear_deploy_cache(self.model_dir_ctrl.GetValue().strip(), self.runtime_dir_ctrl.GetValue().strip())
+
+    def _on_wipe_runtime_dir(self, _event) -> None:
+        rt_dir = self.runtime_dir_ctrl.GetValue().strip()
+        ok_safe, target_or_err = self._ctrl.check_runtime_wipe_target(rt_dir)
+        if not ok_safe:
+            wx.MessageBox(target_or_err, "禁止清空此目录", wx.OK | wx.ICON_ERROR, self)
+            return
+        ans = wx.MessageBox(
+            f"确定要彻底清空以下独立运行环境目录吗？\n\n{target_or_err}\n\n"
+            "此操作会先停止识别后台，然后删除该目录内的全部 Python 与依赖包（将其还原为空文件夹，不影响本地模型文件）。\n"
+            "清空后可随时点击“一键智能部署所选模型”从零重新搭建。",
+            "确认清空独立运行环境目录",
+            wx.YES_NO | wx.NO_DEFAULT | wx.ICON_WARNING,
+            self,
+        )
+        if ans != wx.YES:
+            return
+        self._set_busy(True)
+        self._set_progress(f"正在停止识别后台并清空运行环境目录：{target_or_err}…", percent=20)
+        self._ctrl.wipe_runtime_env(self.model_dir_ctrl.GetValue().strip(), rt_dir)
 
     def _on_import_archive(self, _event) -> None:
         tier = self._focused_tier()

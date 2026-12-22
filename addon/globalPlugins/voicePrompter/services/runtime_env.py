@@ -219,6 +219,87 @@ def clear_runtime_cache() -> None:
     _RUNTIME_CACHE.clear()
 
 
+def check_wipe_safety(target_dir: str) -> tuple[bool, str]:
+    """校验目标运行环境目录是否允许一键清空，严防误删系统盘、用户目录或系统/Conda 公共 Python。"""
+    raw = (target_dir or "").strip()
+    if not raw:
+        raw = str(DEFAULT_MANAGED_RUNTIME_DIR)
+    p = Path(raw).resolve()
+    # 拒绝盘符根目录、系统目录、用户主目录及常见公共目录
+    if p == p.parent:
+        return False, "禁止清空磁盘根目录"
+    home = Path.home().resolve()
+    forbidden = {
+        home,
+        home / "Desktop",
+        home / "Documents",
+        home / "Downloads",
+        home / "miniconda3",
+        home / "anaconda3",
+        Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve(),
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")).resolve(),
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")).resolve(),
+    }
+    local_app = Path(os.environ.get("LOCALAPPDATA", str(home))).resolve()
+    if p in forbidden:
+        return False, f"检测到 {p} 属于系统或公共目录，已禁止清空"
+    low = str(p).lower()
+    if (
+        str(local_app / "programs" / "python").lower() in low
+        or "\\miniconda" in low
+        or "\\anaconda" in low
+        or low.startswith(str(Path(os.environ.get("ProgramFiles", r"C:\Program Files")).resolve()).lower())
+        or low.startswith(str(Path(os.environ.get("SystemRoot", r"C:\Windows")).resolve()).lower())
+    ):
+        return False, f"检测到 {p} 属于系统或 Conda 公共 Python 环境，为防误删已禁止自动清空；请另建独立目录"
+    return True, str(p)
+
+
+def wipe_runtime_directory(target_dir: str) -> tuple[bool, int, str]:
+    """清空指定独立运行环境目录内的全部文件与子文件夹，将其还原为空文件夹。"""
+    import time as _time
+
+    ok, info = check_wipe_safety(target_dir)
+    if not ok:
+        return False, 0, info
+    root = Path(info)
+    if not root.exists():
+        root.mkdir(parents=True, exist_ok=True)
+        clear_runtime_cache()
+        return True, 0, f"运行环境目录 {root} 已为空"
+    if not root.is_dir():
+        return False, 0, f"目标路径不是文件夹：{root}"
+
+    freed = 0
+    for item in root.rglob("*"):
+        if item.is_file():
+            try:
+                freed += item.stat().st_size
+            except OSError:
+                pass
+
+    last_err = ""
+    for attempt in range(4):
+        leftovers = []
+        for child in list(root.iterdir()):
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink(missing_ok=True)
+            except OSError as exc:
+                leftovers.append(child.name)
+                last_err = str(exc)
+        if not leftovers:
+            clear_runtime_cache()
+            return True, freed, f"已清空运行环境目录 {root}（现为空文件夹），共释放 {freed / (1024 * 1024):.1f} MB 空间"
+        if attempt < 3:
+            _time.sleep(0.5)
+
+    clear_runtime_cache()
+    return False, freed, f"部分文件仍被其他程序占用，未能完全清空：{last_err}"
+
+
 def directory_has_runtime(target_dir: str) -> bool:
     """判断指定目录内是否已包含独立 Python 解释器或冻结版 Sidecar。"""
     target_dir = (target_dir or "").strip()
