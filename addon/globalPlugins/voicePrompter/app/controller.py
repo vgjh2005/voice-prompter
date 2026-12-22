@@ -813,7 +813,16 @@ class PrompterController:
                     self.announce(spoken)
             return
 
+        if kind == "importProgress":
+            if self._alive(self._center_dialog):
+                self._center_dialog.show_import_progress(event)
+            return
+
         if kind in {"downloadComplete", "importComplete"}:
+            if self._alive(self._center_dialog):
+                self._center_dialog.show_task_finished(
+                    "模型下载并校验完成" if kind == "downloadComplete" else "离线模型导入完成",
+                )
             self.refresh_models(verify_hash=False)
             self.announce("模型下载并校验完成" if kind == "downloadComplete" else "离线模型导入完成")
             return

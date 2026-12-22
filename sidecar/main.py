@@ -728,7 +728,7 @@ class SidecarServer:
             self._download_cancel.clear()
             def work():
                 try:
-                    info = ModelDownloader(self.writer, self._download_cancel).import_offline(tier, source_path, model_dir)
+                    info = ModelDownloader(self.writer, self._download_cancel).import_offline(tier, source_path, model_dir, request_id=req_id)
                     self.writer.send("importComplete", request_id=req_id, tier=tier, model=info)
                 except Exception as exc:
                     self.writer.send("error", request_id=req_id, code="import", message=str(exc))

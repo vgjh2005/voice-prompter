@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-_TORCH_PCT_RE = re.compile(r"8\s*线程下载\s*CUDA\s*PyTorch[：:]\s*(\d+)%")
+_TORCH_PCT_RE = re.compile(r"8\s*线程下载\s*CUDA\s*PyTorch(?:（[^）]*）)?[：:]\s*(\d+)%")
 
 _TIER_NAMES = {
     "low": "轻量档模型",

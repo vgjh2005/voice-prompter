@@ -360,6 +360,8 @@ def check_exit_safety_guards():
     rc_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / "recognition_center.py").read_text(encoding="utf-8")
     assert "CustomCheckListBox" in rc_src and "wx.CheckListBox(" not in rc_src and "event.Skip()" in rc_src
     assert "wx.TE_DONTWRAP" in rc_src and "start_smart_deploy" in rc_src
+    assert "wx.Gauge" in rc_src and "PopupMenu(" in rc_src and "EVT_CONTEXT_MENU" in rc_src
+    assert rc_src.index("self.runtime_dir_ctrl =") < rc_src.index("self.model_dir_ctrl ="), "运行环境目录必须放在模型目录之前"
     assert "_build_runtime_page" not in rc_src, "模型与运行环境必须合并为单个智能部署页面"
     assert "modelDirectory" in rc_src and "recognizerRuntimeDirectory" in rc_src
     st_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / "settings_dialog.py").read_text(encoding="utf-8")

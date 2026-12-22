@@ -1,16 +1,17 @@
 """Voice Prompter 2.0 统一语音识别与模型智能部署中心。
 
-整合 5 大核心体验：
-1. 国内免代理高速直连镜像源开关（ModelScope + 清华/南大/阿里镜像，绕过代理省流量）；
-2. 5 档多选模型（SenseVoiceSmall、FireRedASR-AED-L 中文唱歌强项、Faster-Whisper Large-v3-Turbo 英日韩多语种、
-   Qwen3-ASR 0.6B/1.7B），按多选自动推算最小所需运行库；
-3. 一键释放磁盘空间（删除选中模型 + 清理安装缓存 wheel-cache 与临时分片）；
-4. NVDA 阶段与 25% 节点节流进度语音播报开关；
-5. 基于本机 GPU/显存的自动勾选推荐与磁盘空间预估；
-且全部多行只读编辑框采用“标签在上 + 全宽 wx.EXPAND + wx.TE_DONTWRAP | wx.HSCROLL”，彻底消除窄栏短换行。
+界面与交互设计：
+1. 目录顺序：运行环境目录（先）→ 模型存放目录（后）→ 国内免代理镜像源 → 进度语音节流开关；
+2. 5 档多选模型列表采用 NVDA 官方 `gui.nvdaControls.CustomCheckListBox`，完整朗读“已选中/未选中”；
+3. 主按钮区精简为“一键智能部署所选模型”“取消任务”“其他选项(&O)…”：
+   导入离线包/文件夹、按硬件推荐勾选、应用目录并刷新、删除所选模型、清理安装缓存全部收入“其他选项”上下文菜单
+   （点击按钮或在模型列表按菜单键 / Shift+F10 均可呼出）；
+4. 实时详细进度展示区（当前阶段描述 + 标准 `wx.Gauge` 进度条 + 全宽不短换行详情日志框），
+   精确呈现“正在下载/正在解压/正在复制/正在校验/正在安装/正在部署”与百分比。
 """
 from __future__ import annotations
 
+import re
 import wx
 from gui import guiHelper, nvdaControls
 
@@ -32,6 +33,7 @@ TIER_SHORT = {
     "medium": "平衡档",
     "high": "高精度档",
 }
+_PCT_RE = re.compile(r"(\d{1,3})\s*%")
 
 
 class RecognitionCenterDialog(wx.Dialog):
@@ -39,10 +41,10 @@ class RecognitionCenterDialog(wx.Dialog):
         super().__init__(
             parent,
             title="Voice Prompter 2 — 语音识别与模型智能部署",
-            size=(900, 700),
+            size=(900, 720),
             style=wx.DEFAULT_DIALOG_STYLE | wx.RESIZE_BORDER,
         )
-        self.SetMinSize((780, 600))
+        self.SetMinSize((780, 620))
         self._ctrl = controller
         self._closed = False
         self._testing = False
@@ -122,16 +124,16 @@ class RecognitionCenterDialog(wx.Dialog):
         helper = guiHelper.BoxSizerHelper(page, orientation=wx.VERTICAL)
         main = wx.BoxSizer(wx.VERTICAL)
 
-        # 1. 目录与镜像源配置区（改完立即生效，直接点部署即可开始下载）
-        dir_box = wx.StaticBoxSizer(wx.VERTICAL, page, "下载目录与网络镜像源（修改后点部署立即生效）")
+        # 1. 目录与镜像源配置区（先运行库目录，后模型存放目录；改完点部署立即生效）
+        dir_box = wx.StaticBoxSizer(wx.VERTICAL, page, "运行环境、模型目录与网络镜像源（修改后点部署立即生效）")
         dir_inner = wx.BoxSizer(wx.VERTICAL)
-        self.model_dir_ctrl = self._add_wide_dir_row(
-            page, dir_inner, "本地模型存放目录(&M)：", str(settings.get("modelDirectory") or ""),
-            "浏览模型目录…", lambda c: self._browse_dir(c, "选择本地模型存放目录"),
-        )
         self.runtime_dir_ctrl = self._add_wide_dir_row(
             page, dir_inner, "识别运行环境目录（留空自动查找）(&E)：", str(settings.get("recognizerRuntimeDirectory") or ""),
             "浏览运行环境目录…", lambda c: self._browse_dir(c, "选择识别运行环境目录"),
+        )
+        self.model_dir_ctrl = self._add_wide_dir_row(
+            page, dir_inner, "本地模型存放目录(&M)：", str(settings.get("modelDirectory") or ""),
+            "浏览模型目录…", lambda c: self._browse_dir(c, "选择本地模型存放目录"),
         )
 
         mirror_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -158,15 +160,16 @@ class RecognitionCenterDialog(wx.Dialog):
         dir_box.Add(dir_inner, 1, wx.EXPAND | wx.ALL, 6)
         main.Add(dir_box, 0, wx.EXPAND | wx.BOTTOM, 8)
 
-        # 2. 5 档多选模型区（使用 NVDA 官方 nvdaControls.CustomCheckListBox，确保完整朗读“已选中/未选中”状态）
-        lbl_models = wx.StaticText(page, label="勾选需要使用的识别模型（空格键勾选或取消，支持多选，自动匹配所需运行库）(&S)：")
+        # 2. 5 档多选模型区（NVDA 官方 CustomCheckListBox，完整朗读选中/未选中；支持菜单键呼出“其他选项”）
+        lbl_models = wx.StaticText(page, label="勾选需要使用的识别模型（空格键多选，菜单键或右键可打开其他选项）(&S)：")
         main.Add(lbl_models, 0, wx.BOTTOM, 4)
         self.model_checklist = nvdaControls.CustomCheckListBox(page, choices=[
             f"{TIER_META[t][0]}（正在检测状态…）" for t in TIER_ORDER
-        ], size=(-1, 132))
+        ], size=(-1, 126))
         self.model_checklist.SetName("勾选需要使用的识别模型（空格键勾选或取消，支持多选）")
         self.model_checklist.SetSelection(0)
         self.model_checklist.Bind(wx.EVT_CHECKLISTBOX, self._on_check_changed)
+        self.model_checklist.Bind(wx.EVT_CONTEXT_MENU, self._on_open_other_menu)
         main.Add(self.model_checklist, 0, wx.EXPAND | wx.BOTTOM, 6)
 
         self.hardware_rec_label = wx.StaticText(page, label="硬件推荐：正在检测本机显卡与磁盘空间…")
@@ -175,43 +178,40 @@ class RecognitionCenterDialog(wx.Dialog):
         self.plan_label = wx.StaticText(page, label="智能部署计划：正在检测本地模型与运行环境…")
         main.Add(self.plan_label, 0, wx.EXPAND | wx.BOTTOM, 8)
 
-        # 3. 两行紧凑操作按钮栏（部署 + 硬件推荐 + 空间清理 + 离线导入）
-        btn_row1 = wx.BoxSizer(wx.HORIZONTAL)
+        # 3. 精简操作按钮栏（主按钮 + 取消 + “其他选项”上下文菜单按钮）
+        btn_row = wx.BoxSizer(wx.HORIZONTAL)
         self.deploy_btn = wx.Button(page, label="一键智能部署所选模型(&D)")
         self.deploy_btn.Bind(wx.EVT_BUTTON, self._on_smart_deploy)
-        self.rec_btn = wx.Button(page, label="按硬件推荐勾选(&H)")
-        self.rec_btn.Bind(wx.EVT_BUTTON, self._on_apply_hw_recommend)
         self.cancel_btn = wx.Button(page, label="取消任务(&X)")
         self.cancel_btn.Enable(False)
         self.cancel_btn.Bind(wx.EVT_BUTTON, lambda _e: self._ctrl.cancel_deploy())
-        self.refresh_btn = wx.Button(page, label="应用目录并刷新检测(&R)")
-        self.refresh_btn.Bind(wx.EVT_BUTTON, self._on_apply_and_refresh)
-        for b in (self.deploy_btn, self.rec_btn, self.cancel_btn, self.refresh_btn):
-            btn_row1.Add(b, 0, wx.RIGHT, 6)
-        main.Add(btn_row1, 0, wx.EXPAND | wx.BOTTOM, 6)
+        self.other_btn = wx.Button(page, label="其他选项(&O)…")
+        self.other_btn.Bind(wx.EVT_BUTTON, self._on_open_other_menu)
+        for b in (self.deploy_btn, self.cancel_btn, self.other_btn):
+            btn_row.Add(b, 0, wx.RIGHT, 8)
+        main.Add(btn_row, 0, wx.EXPAND | wx.BOTTOM, 8)
 
-        btn_row2 = wx.BoxSizer(wx.HORIZONTAL)
-        imp_file_btn = wx.Button(page, label="导入离线包(&I)…")
-        imp_file_btn.Bind(wx.EVT_BUTTON, self._on_import_archive)
-        imp_dir_btn = wx.Button(page, label="导入离线文件夹(&F)…")
-        imp_dir_btn.Bind(wx.EVT_BUTTON, self._on_import_dir)
-        self.delete_btn = wx.Button(page, label="删除所选模型(&K)")
-        self.delete_btn.Bind(wx.EVT_BUTTON, self._on_delete_selected_models)
-        self.clear_cache_btn = wx.Button(page, label="清理安装缓存(&U)")
-        self.clear_cache_btn.Bind(wx.EVT_BUTTON, self._on_clear_cache)
-        for b in (imp_file_btn, imp_dir_btn, self.delete_btn, self.clear_cache_btn):
-            btn_row2.Add(b, 0, wx.RIGHT, 6)
-        main.Add(btn_row2, 0, wx.EXPAND | wx.BOTTOM, 8)
+        # 4. 实时详细进度展示区（当前动作与百分比文字 + 标准无障碍进度条 wx.Gauge）
+        prog_box = wx.StaticBoxSizer(wx.VERTICAL, page, "实时下载与部署进度")
+        prog_inner = wx.BoxSizer(wx.VERTICAL)
+        self.progress_label = wx.StaticText(page, label="当前状态：空闲（勾选模型后点击“一键智能部署所选模型”即可开始）")
+        self.progress_bar = wx.Gauge(page, range=100, style=wx.GA_HORIZONTAL | wx.GA_SMOOTH, size=(-1, 18))
+        self.progress_bar.SetName("当前下载与部署进度")
+        self.progress_bar.SetValue(0)
+        prog_inner.Add(self.progress_label, 0, wx.EXPAND | wx.BOTTOM, 4)
+        prog_inner.Add(self.progress_bar, 0, wx.EXPAND)
+        prog_box.Add(prog_inner, 1, wx.EXPAND | wx.ALL, 6)
+        main.Add(prog_box, 0, wx.EXPAND | wx.BOTTOM, 8)
 
-        # 4. 全宽不短换行详情与实时进度编辑框（标签在上，100% 宽度，无短换行）
-        lbl_log = wx.StaticText(page, label="运行环境状态与部署进度详情(&L)：")
+        # 5. 全宽不短换行详情与完整进度日志框
+        lbl_log = wx.StaticText(page, label="运行环境状态与详细进度日志(&L)：")
         main.Add(lbl_log, 0, wx.BOTTOM, 4)
         self.deploy_log = wx.TextCtrl(
             page,
             style=wx.TE_MULTILINE | wx.TE_READONLY | wx.TE_DONTWRAP | wx.HSCROLL,
-            size=(-1, 185),
+            size=(-1, 165),
         )
-        self.deploy_log.SetName("运行环境状态与部署进度详情")
+        self.deploy_log.SetName("运行环境状态与详细进度日志")
         main.Add(self.deploy_log, 1, wx.EXPAND)
 
         helper.addItem(main, proportion=1, flag=wx.EXPAND)
@@ -219,6 +219,33 @@ class RecognitionCenterDialog(wx.Dialog):
         outer.Add(helper.sizer, 1, wx.EXPAND | wx.ALL, 12)
         page.SetSizer(outer)
         self.notebook.AddPage(page, "模型与环境智能部署")
+
+    def _on_open_other_menu(self, _event) -> None:
+        """弹出“其他选项”上下文菜单（导入离线包/文件夹、硬件推荐勾选、刷新、删模型、清缓存）。"""
+        menu = wx.Menu()
+        busy = self._deploying
+        cache_mb = (self._runtime.get("wheelCacheBytes") or 0) / (1024 * 1024)
+        cache_label = f"清理安装缓存与临时分片（当前 {cache_mb:.0f} MB）(&U)…" if cache_mb >= 1.0 else "清理安装缓存与临时分片(&U)…"
+
+        def add_item(label: str, handler, enabled: bool = True):
+            item = menu.Append(wx.ID_ANY, label)
+            item.Enable(enabled)
+            menu.Bind(wx.EVT_MENU, handler, item)
+            return item
+
+        add_item("按本机硬件推荐勾选模型(&H)", self._on_apply_hw_recommend, enabled=not busy)
+        add_item("应用目录并刷新检测(&R)", self._on_apply_and_refresh, enabled=not busy)
+        menu.AppendSeparator()
+        add_item("导入离线模型压缩包（.zip / .tar.gz）(&I)…", self._on_import_archive, enabled=not busy)
+        add_item("导入离线模型文件夹(&F)…", self._on_import_dir, enabled=not busy)
+        menu.AppendSeparator()
+        add_item("删除已勾选的本地模型(&K)…", self._on_delete_selected_models, enabled=not busy)
+        add_item(cache_label, self._on_clear_cache, enabled=not busy)
+
+        try:
+            self.other_btn.PopupMenu(menu)
+        finally:
+            menu.Destroy()
 
     def _selected_mirror(self) -> str:
         sel = self.mirror_choice.GetSelection()
@@ -323,6 +350,26 @@ class RecognitionCenterDialog(wx.Dialog):
                 f"智能部署计划：已选 {sel_str} → {'；'.join(steps)}（预计总下载约 {tot_str}{disk_note}）{warn}。"
             )
 
+    def _set_progress(self, message: str, percent: int | None = None, *, replace_prefix: str = "") -> None:
+        """统一更新当前任务进度标签、wx.Gauge 进度条以及详细进度日志。"""
+        if self._closed or not message:
+            return
+        self.progress_label.SetLabel(f"当前进度：{message}")
+        if percent is None:
+            m = _PCT_RE.search(message)
+            if m:
+                percent = int(m.group(1))
+        if percent is not None:
+            self.progress_bar.SetValue(max(0, min(100, int(percent))))
+        elif self._deploying:
+            self.progress_bar.Pulse()
+
+        if replace_prefix and self._log_lines and self._log_lines[-1].startswith(replace_prefix):
+            self._log_lines[-1] = message
+        else:
+            self._log_lines.append(message)
+        self._refresh_deploy_text()
+
     def _refresh_deploy_text(self) -> None:
         if self._closed:
             return
@@ -330,8 +377,8 @@ class RecognitionCenterDialog(wx.Dialog):
         if self._log_lines:
             if lines:
                 lines.append("")
-                lines.append("部署与下载进度日志：")
-            lines.extend(self._log_lines[-80:])
+                lines.append("详细操作与下载进度日志：")
+            lines.extend(self._log_lines[-100:])
         self.deploy_log.SetValue("\n".join(lines))
         if self._log_lines:
             self.deploy_log.ShowPosition(self.deploy_log.GetLastPosition())
@@ -339,22 +386,18 @@ class RecognitionCenterDialog(wx.Dialog):
     def append_deploy_log(self, text: str) -> None:
         if self._closed or not text:
             return
-        self._log_lines.append(str(text))
-        self._refresh_deploy_text()
+        self._set_progress(str(text))
 
     def _set_busy(self, busy: bool) -> None:
         self._deploying = busy
         self.deploy_btn.Enable(not busy)
-        self.rec_btn.Enable(not busy)
-        self.refresh_btn.Enable(not busy)
-        self.delete_btn.Enable(not busy)
-        self.clear_cache_btn.Enable(not busy)
+        self.other_btn.Enable(not busy)
         self.cancel_btn.Enable(busy)
 
     def _on_apply_and_refresh(self, _event) -> None:
         model_dir = self.model_dir_ctrl.GetValue().strip()
         runtime_dir = self.runtime_dir_ctrl.GetValue().strip()
-        self.plan_label.SetLabel("正在应用目录并刷新检测本地模型与运行环境…")
+        self.progress_label.SetLabel("当前进度：正在应用目录并刷新检测本地运行环境与模型…")
         self._ctrl.apply_deployment_directories(
             model_dir, runtime_dir, verify_hash=False, announce_change=True,
         )
@@ -362,15 +405,16 @@ class RecognitionCenterDialog(wx.Dialog):
     def _on_smart_deploy(self, _event) -> None:
         tiers = self._checked_tiers()
         if not tiers:
-            self.plan_label.SetLabel("请先在上方列表中按空格勾选至少一个需要使用的模型！")
+            self.progress_label.SetLabel("当前进度：请先在上方列表中按空格勾选至少一个需要使用的模型！")
             self._ctrl.announce("请先至少勾选一个需要使用的识别模型")
             return
         model_dir = self.model_dir_ctrl.GetValue().strip()
         runtime_dir = self.runtime_dir_ctrl.GetValue().strip()
         mirror = self._selected_mirror()
-        self._log_lines = ["正在应用当前目录与下载源并启动智能部署…"]
+        self._log_lines = []
         self._set_busy(True)
-        self._refresh_deploy_text()
+        self.progress_bar.SetValue(0)
+        self._set_progress("正在应用目录配置并准备启动智能部署…", percent=0)
         self._ctrl.start_smart_deploy(tiers, model_dir, runtime_dir, mirror=mirror)
 
     def _on_delete_selected_models(self, _event) -> None:
@@ -392,7 +436,7 @@ class RecognitionCenterDialog(wx.Dialog):
         )
         if ans != wx.YES:
             return
-        self.append_deploy_log(f"正在删除本地模型：{names}…")
+        self._set_progress(f"正在删除本地模型：{names}…")
         self._ctrl.delete_models(present, self.model_dir_ctrl.GetValue().strip(), self.runtime_dir_ctrl.GetValue().strip())
 
     def _on_clear_cache(self, _event) -> None:
@@ -405,7 +449,7 @@ class RecognitionCenterDialog(wx.Dialog):
         )
         if ans != wx.YES:
             return
-        self.append_deploy_log("正在清理安装缓存与临时分片…")
+        self._set_progress("正在清理安装缓存与临时分片…")
         self._ctrl.clear_deploy_cache(self.model_dir_ctrl.GetValue().strip(), self.runtime_dir_ctrl.GetValue().strip())
 
     def _on_import_archive(self, _event) -> None:
@@ -414,7 +458,8 @@ class RecognitionCenterDialog(wx.Dialog):
             if dlg.ShowModal() == wx.ID_OK:
                 model_dir = self.model_dir_ctrl.GetValue().strip()
                 runtime_dir = self.runtime_dir_ctrl.GetValue().strip()
-                self.append_deploy_log(f"正在校验并导入 {tier} 离线压缩包：{dlg.GetPath()}")
+                self._set_busy(True)
+                self._set_progress(f"正在准备解压并导入 {TIER_SHORT.get(tier, tier)} 离线压缩包：{dlg.GetPath()}", percent=0)
                 self._ctrl.apply_deployment_directories(
                     model_dir, runtime_dir,
                     on_ready=lambda p=dlg.GetPath(), t=tier: self._ctrl.import_model(t, p),
@@ -426,7 +471,8 @@ class RecognitionCenterDialog(wx.Dialog):
             if dlg.ShowModal() == wx.ID_OK:
                 model_dir = self.model_dir_ctrl.GetValue().strip()
                 runtime_dir = self.runtime_dir_ctrl.GetValue().strip()
-                self.append_deploy_log(f"正在校验并导入 {tier} 离线文件夹：{dlg.GetPath()}")
+                self._set_busy(True)
+                self._set_progress(f"正在校验并复制导入 {TIER_SHORT.get(tier, tier)} 离线文件夹：{dlg.GetPath()}", percent=0)
                 self._ctrl.apply_deployment_directories(
                     model_dir, runtime_dir,
                     on_ready=lambda p=dlg.GetPath(), t=tier: self._ctrl.import_model(t, p),
@@ -486,9 +532,6 @@ class RecognitionCenterDialog(wx.Dialog):
             else "未检测到可用 CUDA GPU（可使用 CPU 轻量档 / FireRedASR / Whisper）"
         )
         cache_mb = (self._runtime.get("wheelCacheBytes") or 0) / (1024 * 1024)
-        self.clear_cache_btn.SetLabel(
-            f"清理安装缓存（{cache_mb:.0f} MB）(&U)" if cache_mb >= 1.0 else "清理安装缓存(&U)"
-        )
         rec = self._runtime.get("recommendation") or {}
         if rec.get("reason"):
             self.hardware_rec_label.SetLabel(f"硬件推荐：{rec['reason']}")
@@ -515,35 +558,60 @@ class RecognitionCenterDialog(wx.Dialog):
         self._summary_lines = lines
         self._refresh_deploy_text()
         self._rebuild_model_checklist()
+        if not self._deploying:
+            self.progress_label.SetLabel("当前进度：就绪（勾选模型后点击“一键智能部署所选模型”，或在“其他选项”中选择导入与清理）")
 
     def show_runtime_progress(self, text: str) -> None:
         if not self._closed and text:
-            self.plan_label.SetLabel(f"正在部署运行库：{text[:90]}")
-            self.append_deploy_log(text)
+            prefix = "正在 8 线程下载 CUDA PyTorch" if "8 线程下载 CUDA PyTorch" in text else ""
+            self._set_progress(text, replace_prefix=prefix)
 
     def show_download_progress(self, event: dict) -> None:
         if self._closed:
             return
         tier = event.get("tier", "")
         fname = event.get("file", "")
-        pct = event.get("percent", 0)
+        pct = int(event.get("percent") or 0)
+        stage = str(event.get("stage") or "downloading")
+        explicit_msg = str(event.get("message") or "")
+        if explicit_msg:
+            self._set_progress(explicit_msg, percent=pct)
+            return
         done_mb = (event.get("downloadedBytes") or 0) / (1024 * 1024)
         tot_mb = (event.get("totalBytes") or 0) / (1024 * 1024)
-        msg = f"8 线程下载模型 {tier} / {fname}：{pct}%（{done_mb:.1f} / {tot_mb:.1f} MiB）"
-        self.plan_label.SetLabel(msg)
-        if not self._log_lines or not self._log_lines[-1].startswith(f"8 线程下载模型 {tier} / {fname}："):
-            self._log_lines.append(msg)
-        else:
-            self._log_lines[-1] = msg
-        self._refresh_deploy_text()
+        t_name = TIER_SHORT.get(tier, tier)
+        prefix = f"正在 8 线程下载 {t_name} — {fname}："
+        msg = f"{prefix}{pct}%（{done_mb:.1f} / {tot_mb:.1f} MiB）"
+        self._set_progress(msg, percent=pct, replace_prefix=prefix)
+
+    def show_import_progress(self, event: dict) -> None:
+        if self._closed:
+            return
+        msg = str(event.get("message") or "")
+        pct = event.get("percent")
+        if msg:
+            self._set_progress(msg, percent=int(pct) if pct is not None else None)
+
+    def show_task_finished(self, message: str) -> None:
+        if self._closed:
+            return
+        self._set_busy(False)
+        self._set_progress(message, percent=100)
 
     def show_deploy_progress(self, event: dict) -> None:
         if self._closed:
             return
         msg = str(event.get("message") or "")
+        pct = event.get("percent")
         if msg:
-            self.plan_label.SetLabel(msg)
-            self.append_deploy_log(msg)
+            prefix = ""
+            if msg.startswith("下载独立 Python "):
+                prefix = "下载独立 Python "
+            elif msg.startswith("正在解压独立 Python "):
+                prefix = "正在解压独立 Python "
+            elif msg.startswith("正在下载 pip 引导包"):
+                prefix = "正在下载 pip 引导包"
+            self._set_progress(msg, percent=int(pct) if pct is not None else None, replace_prefix=prefix)
 
     def show_deploy_complete(self, event: dict) -> None:
         if self._closed:
@@ -554,16 +622,14 @@ class RecognitionCenterDialog(wx.Dialog):
         if event.get("models"):
             self.show_models(event["models"])
         msg = str(event.get("message") or "智能部署已结束")
-        self.plan_label.SetLabel(msg)
-        self.append_deploy_log(msg)
+        self._set_progress(msg, percent=100 if event.get("ok") else 0)
 
     def show_deploy_error(self, message: str) -> None:
         if self._closed:
             return
         self._set_busy(False)
         msg = f"部署失败：{message}" if message else "部署失败"
-        self.plan_label.SetLabel(msg)
-        self.append_deploy_log(msg)
+        self._set_progress(msg, percent=0)
 
     def show_space_cleaned(self, event: dict) -> None:
         if self._closed:
@@ -573,8 +639,7 @@ class RecognitionCenterDialog(wx.Dialog):
         if event.get("models"):
             self.show_models(event["models"])
         msg = str(event.get("message") or "空间清理完成")
-        self.plan_label.SetLabel(msg)
-        self.append_deploy_log(msg)
+        self._set_progress(msg, percent=100)
 
     # ---------- Tab 2: 话筒采集与识别预检 ----------
     def _build_preflight_page(self) -> None:

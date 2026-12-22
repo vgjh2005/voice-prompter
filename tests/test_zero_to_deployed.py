@@ -405,9 +405,12 @@ def test_zero_model_download_and_offline_import():
                 tf.add(model_root / "low" / "model.int8.onnx", arcname="bundle/model.int8.onnx")
                 tf.add(model_root / "low" / "tokens.txt", arcname="bundle/tokens.txt")
 
+            writer.events.clear()
             offline_root = tmp / "models-offline"
             info_off = md.import_offline("low", str(tgz), str(offline_root))
             assert info_off["valid"] is True
+            imp_stages = {p.get("stage") for et, p in writer.events if et == "importProgress"}
+            assert {"extracting", "verifying", "copying"}.issubset(imp_stages), f"离线导入应回报解压/校验/复制进度：{imp_stages}"
 
             # 篡改 1 字节 -> 离线导入必须因 SHA-256 拒绝
             corrupt_dir = tmp / "corrupt-src"

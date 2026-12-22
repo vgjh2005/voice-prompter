@@ -288,6 +288,26 @@ def _python_has_pip(python_exe: Path) -> bool:
         return False
 
 
+def _format_pip_line_cn(raw: str) -> str:
+    """将 pip 常见英文输出转成直观中文进度描述（正在解析/正在下载/正在安装）。"""
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("Collecting "):
+        return f"正在解析依赖：{txt[len('Collecting '):].strip()[:120]}"
+    if txt.startswith("Downloading "):
+        return f"正在下载依赖包：{txt[len('Downloading '):].strip()[:120]}"
+    if txt.startswith("Using cached "):
+        return f"正在复用本地依赖缓存：{txt[len('Using cached '):].strip()[:120]}"
+    if txt.startswith("Processing "):
+        return f"正在读取本地安装包：{Path(txt[len('Processing '):].strip()).name}"
+    if txt.startswith("Installing collected packages:"):
+        return f"正在安装依赖包：{txt.split(':', 1)[1].strip()[:120]}"
+    if txt.startswith("Successfully installed "):
+        return f"依赖安装完成：{txt[len('Successfully installed '):].strip()[:120]}"
+    if txt.startswith("Building wheel for "):
+        return f"正在编译构建：{txt[len('Building wheel for '):].strip()[:120]}"
+    return txt[:160]
 def _resolve_pip_wheel_url(simple_index_url: str, bypass_proxy: bool, timeout: float = 20.0) -> tuple[str, str, str]:
     page_url = simple_index_url.rstrip("/") + "/pip/"
     req = urllib.request.Request(page_url, headers={"User-Agent": USER_AGENT})
@@ -334,12 +354,23 @@ def _bootstrap_pip_into_python(
                 on_status(f"正在从 {idx_url} 获取 pip 引导包{route}…")
             whl_url, whl_name, whl_sha = _resolve_pip_wheel_url(idx_url, bypass_proxy=bypass)
             whl_path = bootstrap_dir / whl_name
+            last_pip_pct = [-1]
+
+            def on_pip_dl(done: int, total: int, name=whl_name) -> None:
+                if total <= 0:
+                    return
+                pct = int(round((done / total) * 100))
+                if pct != last_pip_pct[0] and (pct % 20 == 0 or pct == 100):
+                    last_pip_pct[0] = pct
+                    if on_status:
+                        on_status(f"正在下载 pip 引导包（{name}）：{pct}%（{done / (1024 * 1024):.1f} / {total / (1024 * 1024):.1f} MiB）")
+
             _download_file(
                 whl_url, whl_path, expected_sha256=whl_sha,
-                bypass_proxy=bypass, cancel_event=cancel_event,
+                bypass_proxy=bypass, cancel_event=cancel_event, on_progress=on_pip_dl,
             )
             if on_status:
-                on_status(f"正在全新独立环境中安装 pip / setuptools / wheel{route}…")
+                on_status(f"正在安装 pip / setuptools / wheel 到独立运行环境{route}…")
             host = urllib.parse.urlparse(idx_url).hostname or ""
             pip_args = [
                 "--no-warn-script-location",
@@ -377,9 +408,9 @@ def _bootstrap_pip_into_python(
                     if cancel_event is not None and cancel_event.is_set():
                         proc.terminate()
                         raise InterruptedError("已取消独立 Python 搭建")
-                    txt = line.strip()
+                    txt = _format_pip_line_cn(line)
                     if txt and on_status:
-                        on_status(txt[:160])
+                        on_status(txt)
                 code = proc.wait()
                 if code != 0:
                     raise RuntimeError(f"pip 引导安装失败（退出码 {code}）")
@@ -494,7 +525,19 @@ def bootstrap_standalone_python(
         if on_status:
             on_status(f"正在解压独立 Python {EMBED_PYTHON_VERSION} 到 {target_path}…")
         with zipfile.ZipFile(zip_path, "r") as zf:
-            zf.extractall(target_path)
+            members = zf.infolist()
+            total_members = max(1, len(members))
+            last_ex_pct = -1
+            for idx, info in enumerate(members, 1):
+                if cancel_event is not None and cancel_event.is_set():
+                    return False, "已取消独立 Python 环境搭建"
+                zf.extract(info, target_path)
+                pct = int(round((idx / total_members) * 100))
+                if on_status and (pct - last_ex_pct >= 15 or idx == total_members):
+                    last_ex_pct = pct
+                    on_status(f"正在解压独立 Python {EMBED_PYTHON_VERSION}（{idx}/{total_members}，{pct}%）：{info.filename}")
+        if on_status:
+            on_status("正在配置独立 Python 路径文件 python313._pth…")
         _configure_embed_pth(target_path)
 
         python_exe = target_path / "python.exe"

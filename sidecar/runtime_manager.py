@@ -364,7 +364,7 @@ def _ensure_torch_wheel(
                     if on_status:
                         mb_done = done / (1024 * 1024)
                         mb_tot = total / (1024 * 1024)
-                        on_status(f"8 线程下载 CUDA PyTorch：{pct}%（{mb_done:.1f} / {mb_tot:.1f} MiB）")
+                        on_status(f"正在 8 线程下载 CUDA PyTorch（{filename}）：{pct}%（{mb_done:.1f} / {mb_tot:.1f} MiB）")
 
             if on_status:
                 on_status(f"开始 8 线程断点续传下载 {filename}{route_note}…")
@@ -384,6 +384,28 @@ def _ensure_torch_wheel(
                 on_status(f"镜像 {idx_url} 不可用，尝试下一个源：{exc}")
 
     raise RuntimeError(f"所有 PyTorch CUDA 镜像均下载失败：{last_err}")
+
+
+def _format_pip_line_cn(raw: str) -> str:
+    """将 pip 输出转化为清晰中文动作描述（正在解析/正在下载/正在安装）。"""
+    txt = (raw or "").strip()
+    if not txt:
+        return ""
+    if txt.startswith("Collecting "):
+        return f"正在解析依赖：{txt[len('Collecting '):].strip()[:120]}"
+    if txt.startswith("Downloading "):
+        return f"正在下载依赖包：{txt[len('Downloading '):].strip()[:120]}"
+    if txt.startswith("Using cached "):
+        return f"正在复用本地缓存包：{txt[len('Using cached '):].strip()[:120]}"
+    if txt.startswith("Processing "):
+        return f"正在读取本地 wheel：{Path(txt[len('Processing '):].strip()).name}"
+    if txt.startswith("Installing collected packages:"):
+        return f"正在安装依赖包：{txt.split(':', 1)[1].strip()[:120]}"
+    if txt.startswith("Successfully installed "):
+        return f"已安装完成：{txt[len('Successfully installed '):].strip()[:120]}"
+    if txt.startswith("Building wheel for "):
+        return f"正在构建扩展包：{txt[len('Building wheel for '):].strip()[:120]}"
+    return txt[:160]
 
 
 def _pip_install(
@@ -422,9 +444,9 @@ def _pip_install(
             if cancel_event is not None and cancel_event.is_set():
                 proc.terminate()
                 raise InterruptedError("依赖安装已取消")
-            text = line.strip()
+            text = _format_pip_line_cn(line)
             if text and on_status:
-                on_status(text[:160])
+                on_status(text)
         code = proc.wait()
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("依赖安装已取消")
