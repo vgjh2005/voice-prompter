@@ -37,7 +37,11 @@ class SongSearchDialog(wx.Dialog):
 
         self.local_btn = wx.Button(self, label="显示本地已缓存曲库(&B)")
         self.local_btn.Bind(wx.EVT_BUTTON, self._on_show_local)
-        action_row.Add(self.local_btn, 0)
+        action_row.Add(self.local_btn, 0, wx.RIGHT, 8)
+
+        self.align_btn = wx.Button(self, label="离线给纯歌词打轴生成 LRC(&G)…")
+        self.align_btn.Bind(wx.EVT_BUTTON, lambda _e: self._ctrl.open_align_dialog(parent=self))
+        action_row.Add(self.align_btn, 0)
         helper.addItem(action_row)
 
         self.status_label = helper.addItem(

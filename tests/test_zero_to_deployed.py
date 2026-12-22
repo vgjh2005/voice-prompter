@@ -729,18 +729,20 @@ def test_five_recommendations_e2e():
         )
         assert fname == whl_name and url.endswith(whl_name)
 
-    # 2) 4 档核心识别模型清单校验（已丢弃 OpenAI Whisper）+ FireRed 轻量依赖推算
+    # 2) 4 档核心识别模型 + 2 个可选增强组件清单校验（已丢弃 OpenAI Whisper）+ 最小依赖推算
     manifest = models_mod.load_manifest()
     assert "whisper" not in manifest, "OpenAI Whisper 档位应已彻底移除"
-    for t in ("low", "firered", "vad_neural", "medium", "high"):
+    for t in ("low", "firered", "vad_neural", "medium", "high", "aligner"):
         assert t in manifest and manifest[t]["files"]
         for fname, meta in manifest[t]["files"].items():
             assert int(meta["size"]) > 0 and len(str(meta["sha256"])) == 64, f"{t}/{fname} 清单不完整"
 
     empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "qwenReady": False, "fullReady": False, "diskFreeGiB": 50.0}
-    m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "vad_neural", "medium", "high")}
+    m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "vad_neural", "medium", "high", "aligner")}
     p_fire = rt_mod.plan_smart_deployment(["firered", "vad_neural"], empty_rt, m_none)
     assert p_fire["runtimeProfiles"] == ["base", "sherpa"], f"FireRed+VAD 仅需 base+sherpa：{p_fire}"
+    p_align = rt_mod.plan_smart_deployment(["aligner"], empty_rt, m_none)
+    assert p_align["runtimeProfiles"] == ["base", "qwen"], f"离线打轴仅需 base+qwen：{p_align}"
     p_combo = rt_mod.plan_smart_deployment(["firered", "medium"], empty_rt, m_none)
     assert p_combo["runtimeProfiles"] == ["base", "sherpa", "qwen"], f"FireRed+平衡需要 base+sherpa+qwen：{p_combo}"
 

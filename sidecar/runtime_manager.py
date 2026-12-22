@@ -43,13 +43,14 @@ CN_PYPI_HOST = "pypi.tuna.tsinghua.edu.cn"
 CUDA_TAG = "cu126"
 DEFAULT_WHEEL_CACHE = DEFAULT_DATA_ROOT / "wheel-cache"
 
-TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high")
+TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high", "aligner")
 TIER_RUNTIME_KIND = {
     "low": "sensevoice",
     "firered": "firered",
     "vad_neural": "sherpa",
     "medium": "qwen",
     "high": "qwen",
+    "aligner": "qwen",
 }
 TIER_DISPLAY_SHORT = {
     "low": "轻量档",
@@ -57,6 +58,7 @@ TIER_DISPLAY_SHORT = {
     "vad_neural": "神经网络 VAD",
     "medium": "平衡档",
     "high": "高精度档",
+    "aligner": "LRC 自动打轴",
 }
 
 _HREF_RE = re.compile(r'href\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)

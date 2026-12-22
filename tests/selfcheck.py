@@ -418,12 +418,49 @@ def check_phase2_language_packs_and_mixed_en():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def check_phase4_forced_aligner():
+    from sidecar.aligner import (
+        build_lrc_from_line_times,
+        clean_lyric_lines,
+        format_lrc_timestamp,
+        map_aligned_items_to_lines,
+        resolve_aligner_language,
+    )
+
+    assert format_lrc_timestamp(0.0) == "[00:00.00]"
+    assert format_lrc_timestamp(65.432) == "[01:05.43]"
+    assert resolve_aligner_language("zh") == "Chinese"
+    assert resolve_aligner_language("yue") == "Cantonese"
+    assert resolve_aligner_language("ja", {"ja": {"aligner": "Japanese"}}) == "Japanese"
+
+    raw = "[00:01.00]后来 我总算学会了如何去爱\n\nBaby 可惜你早已远去\n后来 我总算学会了如何去爱\n"
+    lines = clean_lyric_lines(raw)
+    assert len(lines) == 3
+
+    # 模拟逐字/词时间戳（含重复副歌与中英混排），校验单调精确映射与标准 LRC 回环解析
+    fake_items = [
+        ("后来", 10.0, 11.2), ("我总算学会了", 11.3, 13.5), ("如何去爱", 13.6, 15.0),
+        ("Baby", 16.5, 17.2), ("可惜你", 17.3, 18.8), ("早已远去", 18.9, 20.4),
+        ("后来", 42.0, 43.1), ("我总算学会了", 43.2, 45.0), ("如何去爱", 45.1, 47.0),
+    ]
+    mapped = map_aligned_items_to_lines(lines, fake_items, total_duration=55.0)
+    assert len(mapped) == 3
+    assert abs(mapped[0][0] - 10.0) < 0.05
+    assert abs(mapped[1][0] - 16.5) < 0.05
+    assert abs(mapped[2][0] - 42.0) < 0.05, f"重复副歌必须单调对齐到第二次出现的时间：{mapped}"
+
+    lrc = build_lrc_from_line_times(mapped, title="后来", artist="刘若英")
+    doc = TimedDocument(lrc, mode="singing_accompaniment")
+    assert doc.is_timed and len(doc) == 3 and doc.title == "后来"
+    assert abs((doc.utterances[2].start_time or 0.0) - 42.0) < 0.05
+
+
 def check_exit_safety_guards():
     ctrl_src = (ADDON_PKG_PARENT / "voicePrompter" / "app" / "controller.py").read_text(encoding="utf-8")
     assert "Remove(" not in ctrl_src and ".Destroy(" not in ctrl_src
     assert "self.menu_view.detach()" in ctrl_src
     # 回归守卫：非模态对话框的 _on_close 必须直接 Destroy()，无 wx.SpinCtrlDouble，且多行框防短换行。
-    for dlg_name in ("settings_dialog.py", "recognition_center.py", "song_search_dialog.py", "language_packs_dialog.py"):
+    for dlg_name in ("settings_dialog.py", "recognition_center.py", "song_search_dialog.py", "language_packs_dialog.py", "align_dialog.py"):
         dlg_src = (ADDON_PKG_PARENT / "voicePrompter" / "ui" / dlg_name).read_text(encoding="utf-8")
         assert "self.Destroy()" in dlg_src, f"{dlg_name} 缺少 self.Destroy()"
         assert "wx.ID_CANCEL" not in dlg_src and "wx.ID_CLOSE" not in dlg_src, f"{dlg_name} 不应使用会触发 OnCloseWindow 循环的按钮 ID"
@@ -521,6 +558,7 @@ def main() -> int:
     check_vad_and_sidecar_protocol()
     check_phase1_asr_enhancements()
     check_phase2_language_packs_and_mixed_en()
+    check_phase4_forced_aligner()
     check_voice_host_ear_routing()
     check_exit_safety_guards()
     from tests.test_zero_to_deployed import run_all as run_zero_to_deployed

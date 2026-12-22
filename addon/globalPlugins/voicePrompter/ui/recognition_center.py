@@ -18,13 +18,14 @@ from gui import guiHelper, nvdaControls
 from .. import settings
 from ..config import DOWNLOAD_MIRROR_LABELS
 
-TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high")
+TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high", "aligner")
 TIER_META = {
     "low": ("轻量档 — SenseVoiceSmall Q8", "sensevoice", "CPU 可用，演讲/日常/音频事件过滤推荐"),
     "firered": ("FireRedASR-AED-L int8", "firered", "中文/方言/带伴奏演唱字准率强项，免 PyTorch"),
     "vad_neural": ("Silero VAD v5 神经网络人声检测", "sherpa", "仅 2.2 MB，强伴奏/弹唱防误触增强（可选）"),
     "medium": ("平衡档 — Qwen3-ASR 0.6B", "qwen", "需 CUDA 完整依赖，多语/方言/唱歌均衡"),
     "high": ("高精度档 — Qwen3-ASR 1.7B", "qwen", "需 CUDA 完整依赖，8GB 显存强推"),
+    "aligner": ("离线打轴 — Qwen3-ForcedAligner 0.6B", "qwen", "纯文本歌词+音频一键生成精准 LRC（可选）"),
 }
 TIER_SHORT = {
     "low": "轻量档",
@@ -32,6 +33,7 @@ TIER_SHORT = {
     "vad_neural": "神经网络 VAD",
     "medium": "平衡档",
     "high": "高精度档",
+    "aligner": "LRC 自动打轴",
 }
 _PCT_RE = re.compile(r"(\d{1,3})\s*%")
 

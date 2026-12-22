@@ -127,6 +127,7 @@ class PrompterController:
         self._center_dialog = None
         self._song_dialog = None
         self._lang_dialog = None
+        self._align_dialog = None
         self._modal_open = False
         self._pending_timers: list = []
         self._bootstrap_cancel = None
@@ -1027,6 +1028,29 @@ class PrompterController:
             self.load_text(lrc, source_path=str(saved), title=title, artist=artist, target_mode=mode)
             return
 
+        if kind == "alignProgress":
+            if self._alive(self._align_dialog):
+                self._align_dialog.show_progress(event)
+            return
+
+        if kind == "alignComplete":
+            saved_path = ""
+            if event.get("ok") and event.get("lrcText"):
+                try:
+                    saved = self.lyrics_library.save_song(
+                        str(event.get("title") or "未命名歌曲"),
+                        str(event.get("artist") or ""),
+                        str(event.get("lrcText")),
+                        source="aligner",
+                    )
+                    saved_path = str(saved)
+                except Exception as exc:
+                    log.warning(f"Voice Prompter 2 保存自动打轴 LRC 失败：{exc}")
+            if self._alive(self._align_dialog):
+                self._align_dialog.show_complete(event, saved_path=saved_path)
+            self.announce(str(event.get("message") or "离线打轴已结束"))
+            return
+
         if kind == "error":
             msg = str(event.get("message") or "后台识别错误")
             log.warning(f"Voice Prompter 2 后台错误（code={event.get('code', '')}, fatal={event.get('fatal', False)}）：{msg}")
@@ -1362,6 +1386,44 @@ class PrompterController:
     def on_language_packs_closed(self, dialog) -> None:
         if self._lang_dialog is dialog:
             self._lang_dialog = None
+
+    def open_align_dialog(self, parent=None) -> None:
+        if self._alive(self._align_dialog):
+            self._align_dialog.Raise()
+            self._align_dialog.Show()
+            return
+        from ..ui.align_dialog import AlignLyricsDialog
+        self._align_dialog = AlignLyricsDialog(parent or gui.mainFrame, self)
+        self._align_dialog.Show()
+
+    def on_align_dialog_closed(self, dialog) -> None:
+        if self._align_dialog is dialog:
+            self._align_dialog = None
+
+    def start_align_lyrics(self, audio_path: str, lyrics_text: str, *, language: str = "zh", title: str = "", artist: str = "") -> None:
+        if self.store.state.is_active:
+            self.stop_follow(announce=False)
+        if not self._ensure_sidecar():
+            if self._alive(self._align_dialog):
+                self._align_dialog.show_complete({"ok": False, "message": "识别后台未能启动，请先检查运行环境"})
+            return
+        self._sidecar.send(
+            make_command(
+                "alignLyrics",
+                request_id=self._next_request_id(),
+                audioPath=audio_path,
+                lyricsText=lyrics_text,
+                language=language,
+                title=title,
+                artist=artist,
+                modelDirectory=settings.get("modelDirectory"),
+                languageProfiles=self.language_packs.sidecar_profiles(),
+            )
+        )
+
+    def cancel_align_lyrics(self) -> None:
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(make_command("cancelAlign", request_id=self._next_request_id()))
 
     def set_language(self, value: str) -> None:
         if value == "status":
@@ -1956,7 +2018,7 @@ class PrompterController:
         mirror: str | None = None,
     ) -> None:
         """保存页面当前目录与下载源配置；目标目录无 Python 时自动从零搭建独立 Python 3.13.5 + pip，再启动多选一键智能部署。"""
-        valid_tiers = {"low", "firered", "vad_neural", "medium", "high"}
+        valid_tiers = {"low", "firered", "vad_neural", "medium", "high", "aligner"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
             self.announce("请先至少勾选一个需要使用的识别模型")
@@ -2054,7 +2116,7 @@ class PrompterController:
         threading.Thread(target=worker, name="VP2WipeRuntimeDir", daemon=True).start()
 
     def delete_models(self, tiers: list[str], model_dir: str, runtime_dir: str) -> None:
-        valid_tiers = {"low", "firered", "vad_neural", "medium", "high"}
+        valid_tiers = {"low", "firered", "vad_neural", "medium", "high", "aligner"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
             self.announce("请先勾选要删除的模型")

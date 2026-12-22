@@ -89,6 +89,28 @@
       "files": {
         "silero_vad_v5.onnx": {"size": 2313101, "sha256": "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396"}
       }
+    },
+    "aligner": {
+      "displayName": "Qwen3-ForcedAligner-0.6B（离线纯歌词自动生成 LRC 时间轴，可选）",
+      "version": "2026-01-29",
+      "runtime": "qwen",
+      "kind": "aligner",
+      "license": "Apache-2.0",
+      "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
+      "repositories": {
+        "huggingface": "Qwen/Qwen3-ForcedAligner-0.6B",
+        "modelscope": "Qwen/Qwen3-ForcedAligner-0.6B"
+      },
+      "files": {
+        "chat_template.json": {"size": 1161, "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"},
+        "config.json": {"size": 5982, "sha256": "d616c65d46c4b90bdc651b0a0963ea932732241140f337f9bb6b0335a9c8ef09"},
+        "generation_config.json": {"size": 115, "sha256": "948d089b23bca1d214e768d59c4438365665f52ec6d33678f4062206b3fbbb8c"},
+        "merges.txt": {"size": 1671853, "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"},
+        "model.safetensors": {"size": 1835544544, "sha256": "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7"},
+        "preprocessor_config.json": {"size": 330, "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"},
+        "tokenizer_config.json": {"size": 12666, "sha256": "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c"},
+        "vocab.json": {"size": 2776833, "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"}
+      }
     }
   }
 }

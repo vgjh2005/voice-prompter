@@ -87,12 +87,14 @@ class SidecarServer:
         self._sing_heard_notified = False
         self._sing_monitor_stop = threading.Event()
 
-        # 模型与运行库任务取消事件
+        # 模型、运行库与离线打轴任务取消事件
         self._download_cancel = threading.Event()
         self._download_thread: threading.Thread | None = None
         self._runtime_cancel = threading.Event()
         self._deploy_cancel = threading.Event()
         self._deploy_lock = threading.Lock()
+        self._align_cancel = threading.Event()
+        self._align_lock = threading.Lock()
 
         # Windows SMTC 伴奏同步
         self._smtc = SmtcSyncWatcher(self._on_smtc_update)
@@ -597,6 +599,7 @@ class SidecarServer:
 
         if action == "shutdown":
             self._shutdown.set()
+            self._align_cancel.set()
             self._smtc.stop()
             self._stop_sing_search(run_asr=False)
             self._stop_input_test(run_asr=False)
@@ -970,6 +973,80 @@ class SidecarServer:
                 except Exception as exc:
                     self.writer.send("error", request_id=req_id, code="deleteModels", message=f"删除模型失败：{exc}")
             threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "cancelAlign":
+            self._align_cancel.set()
+            return True
+
+        if action == "alignLyrics":
+            audio_path = str(cmd.get("audioPath") or "")
+            lyrics_text = str(cmd.get("lyricsText") or "")
+            language = str(cmd.get("language") or "zh")
+            title = str(cmd.get("title") or "")
+            artist = str(cmd.get("artist") or "")
+            model_dir = str(cmd.get("modelDirectory") or DEFAULT_MODEL_DIR)
+            profiles = cmd.get("languageProfiles") if isinstance(cmd.get("languageProfiles"), dict) else self._language_profiles
+            self._align_cancel.clear()
+
+            def release_asr_for_align():
+                if self._asr is not None:
+                    try:
+                        self._asr.close()
+                    except Exception:
+                        pass
+                    self._asr = None
+                    self._asr_key = None
+
+            def work():
+                if not self._align_lock.acquire(blocking=False):
+                    self.writer.send("alignComplete", request_id=req_id, ok=False, cancelled=False, message="已有离线 LRC 打轴任务正在进行，请稍候或先取消当前任务")
+                    return
+                try:
+                    from sidecar.aligner import align_audio_to_lrc
+                    store = ModelStore(model_dir)
+                    st = store.inspect("aligner", verify_hash=False)
+                    if not st.get("valid"):
+                        raise RuntimeError(f"离线打轴模型尚未就绪（{st.get('reason') or '未下载'}），请先在“语音识别与模型管理”中勾选并部署“LRC 自动打轴”模型。")
+                    if not st.get("runtimeReady"):
+                        raise RuntimeError("Qwen 完整运行库尚未安装，请先在“语音识别与模型管理”中部署“LRC 自动打轴”模型。")
+                    res = align_audio_to_lrc(
+                        audio_path=audio_path,
+                        lyrics_text=lyrics_text,
+                        model_dir=st["path"],
+                        language=language,
+                        language_profiles=profiles,
+                        title=title,
+                        artist=artist,
+                        asr_lock=self._asr_lock,
+                        release_asr_cb=release_asr_for_align,
+                        on_progress=lambda pct, stage, msg: self.writer.send(
+                            "alignProgress", request_id=req_id, percent=pct, stage=stage, message=msg,
+                        ),
+                        cancel_event=self._align_cancel,
+                    )
+                    self.writer.send(
+                        "alignComplete",
+                        request_id=req_id,
+                        ok=True,
+                        cancelled=False,
+                        title=title,
+                        artist=artist,
+                        lrcText=res["lrcText"],
+                        lineCount=res["lineCount"],
+                        duration=res["duration"],
+                        language=res["language"],
+                        device=res["device"],
+                        message=f"离线 LRC 自动打轴完成（共 {res['lineCount']} 句，时长 {res['duration']:.1f} 秒）",
+                    )
+                except InterruptedError:
+                    self.writer.send("alignComplete", request_id=req_id, ok=False, cancelled=True, message="已取消离线 LRC 打轴任务")
+                except Exception as exc:
+                    self.writer.send("alignComplete", request_id=req_id, ok=False, cancelled=False, message=f"离线打轴失败：{exc}")
+                finally:
+                    self._align_lock.release()
+
+            threading.Thread(target=work, name="SidecarAlignLyrics", daemon=True).start()
             return True
 
         return True
