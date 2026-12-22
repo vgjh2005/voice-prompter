@@ -376,6 +376,68 @@ def check_exit_safety_guards():
     assert "speak_if_ready" in voice_src and "start_async" in voice_src
 
 
+def check_phase1_asr_enhancements():
+    import numpy as np
+    from sidecar import asr as asr_mod
+    from voicePrompter import settings as vp_settings
+
+    # 1. OpenAI Whisper 已彻底移除，旧配置 tier="whisper" 自动回退为 "auto"
+    assert not hasattr(asr_mod, "FasterWhisperASR")
+    vp_settings.reset_fallback()
+    vp_settings.update({"tier": "whisper"})
+    assert vp_settings.get("tier") == "auto"
+    vp_settings.reset_fallback()
+
+    # 2. SenseVoice 富文本事件解析与非人声短幻听门控（长歌词放行，纯 BGM/掌声短噪音拦截）
+    assert asr_mod.parse_sensevoice_event("<|BGM|>", "") == "bgm"
+    assert asr_mod.parse_sensevoice_event("", "<|zh|><|NEUTRAL|><|Applause|>啪") == "applause"
+    assert asr_mod.parse_sensevoice_emotion("", "<|zh|><|HAPPY|><|Speech|>好") == "happy"
+    assert asr_mod.is_non_speech_hallucination(asr_mod.RecognitionResult("啊", "zh", event="bgm")) is True
+    assert asr_mod.is_non_speech_hallucination(asr_mod.RecognitionResult("后来我总算学会了", "zh", event="bgm")) is False
+    assert asr_mod.is_non_speech_hallucination(asr_mod.RecognitionResult("好", "zh", event="speech")) is False
+
+    # 3. FireRedASR 自动语言不再硬编码 "zh"，且 >55s 长音频自动安全分片
+    fake_fr = asr_mod.FireRedASR.__new__(asr_mod.FireRedASR)
+    fake_fr._lock = threading.Lock()
+    fake_fr._closed = False
+    chunks_seen = []
+
+    class DummyRec:
+        def create_stream(self):
+            class S:
+                result = type("R", (), {"text": "片段"})()
+                def accept_waveform(self, sr, wav):
+                    chunks_seen.append(len(wav))
+            return S()
+        def decode_stream(self, s):
+            pass
+
+    fake_fr._recognizer = DummyRec()
+    res_auto = fake_fr.transcribe(np.zeros(16000 * 2, dtype=np.float32), language="auto")
+    assert res_auto.language == "unknown", f"FireRedASR auto 模式不应硬编码 zh：{res_auto}"
+    res_yue = fake_fr.transcribe(np.zeros(16000 * 2, dtype=np.float32), language="yue")
+    assert res_yue.language == "yue"
+    chunks_seen.clear()
+    res_long = fake_fr.transcribe(np.zeros(int(16000 * 70), dtype=np.float32), language="auto")
+    assert len(chunks_seen) == 2 and all(c <= int(16000 * asr_mod.MAX_FIRERED_SECONDS) for c in chunks_seen)
+    assert res_long.text == "片段 片段"
+
+    # 4. QwenASR 动态上下文透传
+    captured_kwargs = {}
+
+    class DummyQwenModel:
+        def transcribe(self, **kwargs):
+            captured_kwargs.update(kwargs)
+            return [type("Out", (), {"text": "后来我总算学会了", "language": "Chinese"})()]
+
+    fake_qwen = asr_mod.QwenASR.__new__(asr_mod.QwenASR)
+    fake_qwen._lock = threading.Lock()
+    fake_qwen._closed = False
+    fake_qwen._model = DummyQwenModel()
+    q_res = fake_qwen.transcribe(np.zeros(16000, dtype=np.float32), language="zh", context="后来 我总算学会了如何去爱")
+    assert q_res.text == "后来我总算学会了" and "如何去爱" in captured_kwargs.get("context", "")
+
+
 def main() -> int:
     check_phonetics()
     check_lrc_and_document()
@@ -385,6 +447,7 @@ def main() -> int:
     check_local_lyrics_cache()
     check_voice_commands_and_rate()
     check_vad_and_sidecar_protocol()
+    check_phase1_asr_enhancements()
     check_voice_host_ear_routing()
     check_exit_safety_guards()
     from tests.test_zero_to_deployed import run_all as run_zero_to_deployed

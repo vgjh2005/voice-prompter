@@ -21,8 +21,7 @@ MODE_LABELS = {
 TIER_LABELS = {
     "auto": "自动选择（推荐）",
     "low": "轻量档（SenseVoiceSmall Q8，纯 CPU 开箱即用）",
-    "firered": "FireRedASR-AED-L（中文/带伴奏演唱强项，免 PyTorch）",
-    "whisper": "Faster-Whisper Large-v3-Turbo（英日韩/中英混唱强项，免 PyTorch）",
+    "firered": "FireRedASR-AED-L（中文/方言/带伴奏演唱强项，免 PyTorch）",
     "medium": "平衡档（Qwen3-ASR-0.6B）",
     "high": "高精度档（Qwen3-ASR-1.7B）",
 }
@@ -112,12 +111,14 @@ DEFAULTS = {
     "acrAccessKey": "",
     "acrAccessSecret": "",
 
-    # 音频输入与 VAD
+    # 音频输入、VAD 与识别增强
     "audioBackend": "wasapi",
     "wasapiDevice": "",
     "asioDevice": "",
     "asioChannel": 0,
     "vadMode": "adaptive",              # off / speech / adaptive（兼容弹唱伴奏底噪）
+    "contextBiasing": True,             # Qwen3-ASR 动态喂入当前窗口文稿/歌词上下文偏置
+    "filterNonSpeechEvents": True,      # SenseVoice 过滤纯伴奏/掌声/笑声引发的短幻听误触
 
     # 提词语音与单耳耳返（100% 兼容 64/32 位所有 NVDA 语音库）
     "promptVoice": "",                  # 格式: synth|voice_id，空则跟随当前或系统可用

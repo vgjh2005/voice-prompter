@@ -52,12 +52,10 @@ def runtime_available(runtime: str) -> bool:
 
     if not has_all("numpy", "sounddevice", "soxr"):
         return False
-    if runtime in {"sensevoice", "firered"}:
+    if runtime in {"sensevoice", "firered", "sherpa"}:
         return has_all("sherpa_onnx")
     if runtime == "qwen":
         return has_all("torch", "qwen_asr", "transformers", "accelerate", "librosa", "soundfile", "nagisa")
-    if runtime == "whisper":
-        return has_all("faster_whisper", "ctranslate2")
     return False
 
 
@@ -148,17 +146,21 @@ class ModelStore:
 
     def choose_tier(self, requested: str = "auto") -> tuple[str, Path]:
         statuses = self.inspect_all(verify_hash=False)
-        if requested != "auto":
-            st = statuses.get(requested)
+        req = (requested or "auto").strip().lower()
+        # 兼容旧版本保存了已移除的 whisper 档位：平滑回退到自动选择。
+        if req == "whisper":
+            req = "auto"
+        if req != "auto":
+            st = statuses.get(req)
             if not st or not st["valid"]:
-                raise RuntimeError(f"所选档位 {requested} 的模型尚未就绪（{(st or {}).get('reason', '未下载')}）")
+                raise RuntimeError(f"所选档位 {req} 的模型尚未就绪（{(st or {}).get('reason', '未下载')}）")
             if not st["runtimeReady"]:
-                raise RuntimeError(f"所选档位 {requested} 的运行库（{st['runtime']}）未安装")
-            return requested, Path(st["path"])
+                raise RuntimeError(f"所选档位 {req} 的运行库（{st['runtime']}）未安装")
+            return req, Path(st["path"])
 
         gpu = probe_gpu()
-        # 自动选择：有足够显存优先 Qwen 高/平衡档，其次 FireRedASR（中文唱歌强项），再其次 Whisper / SenseVoice 轻量档。
-        order = ["firered", "whisper", "low"]
+        # 自动选择：有足够显存优先 Qwen 高/平衡档，其次 FireRedASR（中文唱歌强项），再其次 SenseVoice 轻量档。
+        order = ["firered", "low"]
         if gpu["cudaAvailable"] and gpu["vramGiB"] >= TIER_VRAM_GIB["medium"]:
             order.insert(0, "medium")
         if gpu["cudaAvailable"] and gpu["vramGiB"] >= TIER_VRAM_GIB["high"]:

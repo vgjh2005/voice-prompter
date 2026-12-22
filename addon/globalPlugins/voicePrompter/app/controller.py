@@ -448,7 +448,31 @@ class PrompterController:
             proto.stop(PROCESS_STOP_TIMEOUT_SECONDS)
         self.store.update(recognizer_status="已停止", microphone_status="released", media_synced=False)
 
-    def _recognition_config(self) -> dict:
+    def _build_context_window(self) -> str:
+        """构建当前句及前后邻近句的简洁上下文窗口，供 Qwen3-ASR 动态上下文偏置。"""
+        if self.document is None or not settings.get("contextBiasing"):
+            return ""
+        start = max(0, self.document.index - 1)
+        stop = min(len(self.document.utterances), self.document.index + 5)
+        parts: list[str] = []
+        total = 0
+        for idx in range(start, stop):
+            txt = (self.document.utterances[idx].text or "").strip()
+            if not txt:
+                continue
+            if total + len(txt) > 200 and parts:
+                break
+            parts.append(txt)
+            total += len(txt) + 1
+        return " ".join(parts)[:220]
+
+    def _send_context_update(self) -> None:
+        if self._sidecar and self._sidecar.running and self.store.state.run_state in {"loading", "following", "paused"}:
+            self._sidecar.send(
+                make_command("updateContext", session=self._session_id, context=self._build_context_window())
+            )
+
+    def _recognition_config(self, *, include_context: bool = True) -> dict:
         backend = settings.get("audioBackend")
         return {
             "tier": settings.get("tier"),
@@ -458,6 +482,9 @@ class PrompterController:
             "asioDevice": settings.get("asioDevice"),
             "asioChannel": int(settings.get("asioChannel") or 0),
             "vadMode": settings.get("vadMode"),
+            "contextBiasing": bool(settings.get("contextBiasing")),
+            "filterNonSpeechEvents": bool(settings.get("filterNonSpeechEvents")),
+            "context": self._build_context_window() if include_context else "",
             "modelDirectory": settings.get("modelDirectory"),
             "mediaDuration": self._media_duration,
             "acrHost": settings.get("acrHost") or "",
@@ -590,7 +617,7 @@ class PrompterController:
             self._song_dialog.set_singing_active(True)
             self._song_dialog.show_status("正在准备听唱搜歌，请稍候…")
         self._sidecar.send(
-            make_command("startSingSearch", request_id=self._sing_search_req_id, config=self._recognition_config())
+            make_command("startSingSearch", request_id=self._sing_search_req_id, config=self._recognition_config(include_context=False))
         )
         self.announce("正在准备听唱搜歌，请稍候")
 
@@ -1150,6 +1177,7 @@ class PrompterController:
         self.scheduler.mark_cued(index)
         self.session.save(self.document)
         self._sync_store_basics()
+        self._send_context_update()
         text = self._prepared_text if (self._prepared_index == index and self._prepared_text) else self._build_prompt_text(index)
         self._prepared_index = -1
         self._prepared_text = ""
@@ -1241,6 +1269,7 @@ class PrompterController:
         self.rate_follower.reset_sentence()
         self.session.save(self.document)
         self._sync_store_basics()
+        self._send_context_update()
         self._speak_prompt(self.document.index)
 
     def previous_sentence(self) -> None:
@@ -1254,6 +1283,7 @@ class PrompterController:
         self.rate_follower.reset_sentence()
         self.session.save(self.document)
         self._sync_store_basics()
+        self._send_context_update()
         self._speak_prompt(self.document.index)
 
     def repeat_current(self) -> None:
@@ -1289,6 +1319,7 @@ class PrompterController:
         self.rate_follower.reset_sentence()
         self.session.save(self.document)
         self._sync_store_basics()
+        self._send_context_update()
         self._speak_prompt_text(f"第 {number} 句。{self.document.current.text}")
 
     # ---------- 语言与独立播报 ----------
@@ -1492,7 +1523,15 @@ class PrompterController:
             self.language.set_manual(settings.get("language"))
         self._send_language_config()
         if self._sidecar and self._sidecar.running:
-            self._sidecar.send(make_command("configure", session=self._session_id, config={"vadMode": settings.get("vadMode")}))
+            self._sidecar.send(make_command(
+                "configure", session=self._session_id,
+                config={
+                    "vadMode": settings.get("vadMode"),
+                    "contextBiasing": bool(settings.get("contextBiasing")),
+                    "filterNonSpeechEvents": bool(settings.get("filterNonSpeechEvents")),
+                    "context": self._build_context_window(),
+                },
+            ))
 
         if voice_restarted:
             import threading
@@ -1660,7 +1699,6 @@ class PrompterController:
             "targetDir": target,
             "strictDirectory": sel.strict_directory,
             "coreReady": False,
-            "whisperReady": False,
             "fullReady": False,
             "cudaReady": False,
             "gpu": {
@@ -1853,7 +1891,7 @@ class PrompterController:
         mirror: str | None = None,
     ) -> None:
         """保存页面当前目录与下载源配置；目标目录无 Python 时自动从零搭建独立 Python 3.13.5 + pip，再启动多选一键智能部署。"""
-        valid_tiers = {"low", "firered", "whisper", "medium", "high"}
+        valid_tiers = {"low", "firered", "medium", "high"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
             self.announce("请先至少勾选一个需要使用的识别模型")
@@ -1951,7 +1989,7 @@ class PrompterController:
         threading.Thread(target=worker, name="VP2WipeRuntimeDir", daemon=True).start()
 
     def delete_models(self, tiers: list[str], model_dir: str, runtime_dir: str) -> None:
-        valid_tiers = {"low", "firered", "whisper", "medium", "high"}
+        valid_tiers = {"low", "firered", "medium", "high"}
         selected = [str(t) for t in (tiers or []) if str(t) in valid_tiers]
         if not selected:
             self.announce("请先勾选要删除的模型")

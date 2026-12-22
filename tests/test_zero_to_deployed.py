@@ -575,38 +575,34 @@ def test_deployed_cuda_runtime_and_models_e2e():
 
 def test_smart_deploy_planner_and_multi_select():
     """阶段 6：单页多选正交最小依赖规划 + Sidecar smartDeploy 全链路（本地环回，0 代理流量）。"""
-    empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": False, "fullReady": False}
-    sherpa_rt = {"baseReady": True, "sherpaReady": True, "coreReady": True, "whisperReady": False, "qwenReady": False, "fullReady": False}
-    qwen_rt = {"baseReady": True, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": True, "fullReady": True}
-    all_rt = {"baseReady": True, "sherpaReady": True, "coreReady": True, "whisperReady": True, "qwenReady": True, "fullReady": True}
+    empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "qwenReady": False, "fullReady": False}
+    sherpa_rt = {"baseReady": True, "sherpaReady": True, "coreReady": True, "qwenReady": False, "fullReady": False}
+    qwen_rt = {"baseReady": True, "sherpaReady": False, "coreReady": False, "qwenReady": True, "fullReady": True}
+    all_rt = {"baseReady": True, "sherpaReady": True, "coreReady": True, "qwenReady": True, "fullReady": True}
     models_none = {
         "low": {"valid": False, "totalBytes": 230 * 1024 * 1024},
         "firered": {"valid": False, "totalBytes": 1620 * 1024 * 1024},
-        "whisper": {"valid": False, "totalBytes": 1510 * 1024 * 1024},
         "medium": {"valid": False, "totalBytes": 1800 * 1024 * 1024},
         "high": {"valid": False, "totalBytes": 4400 * 1024 * 1024},
     }
     models_low_only = {**models_none, "low": {"valid": True, "totalBytes": 230 * 1024 * 1024}}
     models_all = {k: {"valid": True, "totalBytes": v["totalBytes"]} for k, v in models_none.items()}
 
-    # 逐组独立最小依赖矩阵核验：
+    # 逐组独立最小依赖矩阵核验（已移除 OpenAI Whisper）：
     assert rt_mod.plan_smart_deployment(["low"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa"]
     assert rt_mod.plan_smart_deployment(["firered"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa"]
-    assert rt_mod.plan_smart_deployment(["whisper"], empty_rt, models_none)["runtimeProfiles"] == ["base", "whisper"]
     assert rt_mod.plan_smart_deployment(["medium"], empty_rt, models_none)["runtimeProfiles"] == ["base", "qwen"]
     assert rt_mod.plan_smart_deployment(["high"], empty_rt, models_none)["runtimeProfiles"] == ["base", "qwen"]
-    assert rt_mod.plan_smart_deployment(["medium", "whisper"], empty_rt, models_none)["runtimeProfiles"] == ["base", "whisper", "qwen"]
+    assert rt_mod.plan_smart_deployment(["firered", "medium"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa", "qwen"]
     # 增量补齐校验：已有 base+sherpa 时只补缺失组，绝不重复装 base
     p2 = rt_mod.plan_smart_deployment(["high", "low", "medium"], sherpa_rt, models_low_only)
     assert p2["runtimeProfiles"] == ["qwen"] and p2["missingModels"] == ["medium", "high"] and p2["alreadyReadyModels"] == ["low"]
-    assert rt_mod.plan_smart_deployment(["whisper"], sherpa_rt, models_low_only)["runtimeProfiles"] == ["whisper"]
     assert rt_mod.plan_smart_deployment(["low"], qwen_rt, models_none)["runtimeProfiles"] == ["sherpa"]
     # 校验每个 requirement_pins 集合严格无污染
     assert set(rt_mod.requirement_pins("base").keys()) == {"numpy", "sounddevice", "soxr"}
     assert set(rt_mod.requirement_pins("sherpa").keys()) == {"sherpa-onnx", "sherpa-onnx-core"}
-    assert set(rt_mod.requirement_pins("whisper").keys()) == {"faster-whisper", "ctranslate2"}
-    assert "sherpa-onnx" not in rt_mod.requirement_pins("qwen") and "faster-whisper" not in rt_mod.requirement_pins("qwen")
-    assert "sherpa-onnx" not in rt_mod.requirement_pins("full") and "faster-whisper" not in rt_mod.requirement_pins("full")
+    assert "sherpa-onnx" not in rt_mod.requirement_pins("qwen")
+    assert "sherpa-onnx" not in rt_mod.requirement_pins("full")
 
     # 全已就绪 -> 0 动作跳过
     p3 = rt_mod.plan_smart_deployment(["low", "medium"], all_rt, models_all)
@@ -644,7 +640,7 @@ def test_smart_deploy_planner_and_multi_select():
             },
         }
         installed_profiles: list[str] = []
-        rt_state = {"baseReady": False, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": False, "fullReady": False, "cudaReady": False, "gpu": {}, "packages": {}}
+        rt_state = {"baseReady": False, "sherpaReady": False, "coreReady": False, "qwenReady": False, "fullReady": False, "cudaReady": False, "gpu": {}, "packages": {}}
 
         class CaptureWriter:
             def __init__(self):
@@ -671,8 +667,6 @@ def test_smart_deploy_planner_and_multi_select():
                 if profile in {"qwen", "full"}:
                     rt_state["qwenReady"] = True
                     rt_state["fullReady"] = True
-                if profile == "whisper":
-                    rt_state["whisperReady"] = True
                 return dict(rt_state)
 
             main_mod.install_profile = fake_install
@@ -711,7 +705,7 @@ def test_smart_deploy_planner_and_multi_select():
 
 
 def test_five_recommendations_e2e():
-    """阶段 7：5 项扩展功能全覆盖（国内免代理直连、FireRed/Whisper 新模型、空间清理、25% 节流播报、硬件推荐）。"""
+    """阶段 7：扩展功能全覆盖（国内免代理直连、FireRed 模型、空间清理、硬件推荐）。"""
     # 1) 国内免代理直连镜像策略 + Aliyun 静态目录 HTML 实体解析
     repos = {"modelscope": "org/repo", "huggingface": "org/repo"}
     cn_urls = dl_mod._repo_file_urls(repos, "weights.bin", mirror="cn_direct")
@@ -735,21 +729,20 @@ def test_five_recommendations_e2e():
         )
         assert fname == whl_name and url.endswith(whl_name)
 
-    # 2) 5 档模型清单校验 + FireRed/Whisper 轻量依赖推算（绝不拉 2.5GB CUDA Torch）
+    # 2) 4 档核心识别模型清单校验（已丢弃 OpenAI Whisper）+ FireRed 轻量依赖推算
     manifest = models_mod.load_manifest()
-    for t in ("low", "firered", "whisper", "medium", "high"):
+    assert "whisper" not in manifest, "OpenAI Whisper 档位应已彻底移除"
+    for t in ("low", "firered", "medium", "high"):
         assert t in manifest and manifest[t]["files"]
         for fname, meta in manifest[t]["files"].items():
             assert int(meta["size"]) > 0 and len(str(meta["sha256"])) == 64, f"{t}/{fname} 清单不完整"
 
-    empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": False, "fullReady": False, "diskFreeGiB": 50.0}
-    m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "whisper", "medium", "high")}
+    empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "qwenReady": False, "fullReady": False, "diskFreeGiB": 50.0}
+    m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "medium", "high")}
     p_fire = rt_mod.plan_smart_deployment(["firered"], empty_rt, m_none)
     assert p_fire["runtimeProfiles"] == ["base", "sherpa"], f"FireRed 仅需 base+sherpa：{p_fire}"
-    p_whisp = rt_mod.plan_smart_deployment(["whisper"], empty_rt, m_none)
-    assert p_whisp["runtimeProfiles"] == ["base", "whisper"], f"Whisper 仅需 base+whisper（绝不装 sherpa）：{p_whisp}"
-    p_combo = rt_mod.plan_smart_deployment(["medium", "whisper"], empty_rt, m_none)
-    assert p_combo["runtimeProfiles"] == ["base", "whisper", "qwen"], f"平衡+Whisper 需要 base+whisper+qwen（绝不装 sherpa）：{p_combo}"
+    p_combo = rt_mod.plan_smart_deployment(["firered", "medium"], empty_rt, m_none)
+    assert p_combo["runtimeProfiles"] == ["base", "sherpa", "qwen"], f"FireRed+平衡需要 base+sherpa+qwen：{p_combo}"
 
     # 3) 空间释放（wheel-cache 清理 + 删除指定模型，不误删其他档位）
     tmp = Path(tempfile.mkdtemp(prefix="vp2-space-test-"))
@@ -891,7 +884,7 @@ def run_all() -> None:
     test_smart_deploy_planner_and_multi_select()
     print("  [通过] 阶段 6：单页多选智能部署规划 + Sidecar smartDeploy 全链路 + 重复点击 0 流量跳过")
     test_five_recommendations_e2e()
-    print("  [通过] 阶段 7：扩展能力（国内免代理直连、FireRed/Whisper 新模型、空间清理、硬件推荐）")
+    print("  [通过] 阶段 7：扩展能力（国内免代理直连、FireRed 模型、空间清理、硬件推荐）")
     test_strict_runtime_isolation_and_standalone_bootstrap()
     print("  [通过] 阶段 8：指定目录严格隔离（绝不借用系统 Python）+ 从零独立 Python 引导与校验")
 

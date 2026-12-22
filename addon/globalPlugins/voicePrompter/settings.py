@@ -42,6 +42,8 @@ SPEC = {
     "asioDevice": 'string(default="")',
     "asioChannel": 'integer(min=0, max=63, default=0)',
     "vadMode": f'string(default="{DEFAULTS["vadMode"]}")',
+    "contextBiasing": f'boolean(default={DEFAULTS["contextBiasing"]})',
+    "filterNonSpeechEvents": f'boolean(default={DEFAULTS["filterNonSpeechEvents"]})',
     "promptVoice": 'string(default="")',
     "promptRate": f'integer(min=0, max=100, default={DEFAULTS["promptRate"]})',
     "promptPitch": f'integer(min=0, max=100, default={DEFAULTS["promptPitch"]})',
@@ -86,6 +88,8 @@ def get(key: str, default=None):
         value = _FALLBACK_STORE.get(key, _resolve_default(key) if default is None else default)
     if key in {"modelDirectory", "lyricsDirectory"} and not value:
         return DEFAULTS[key]
+    if key == "tier" and str(value or "").strip().lower() == "whisper":
+        return "auto"
     return value
 
 

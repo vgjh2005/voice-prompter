@@ -18,7 +18,6 @@ DEFAULT_LYRICS_DIR = str(DEFAULT_DATA_ROOT / "lyrics")
 TIER_VRAM_GIB = {
     "low": 0.0,
     "firered": 0.0,
-    "whisper": 0.0,
     "medium": 2.5,
     "high": 5.5,
 }

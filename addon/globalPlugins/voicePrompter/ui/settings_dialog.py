@@ -437,6 +437,16 @@ class SettingsDialog(wx.Dialog):
         self._tier_keys, tier_labels = _choice_keys(TIER_LABELS)
         self.tier_choice = self._add_choice(helper, "识别模型档位(&T)：", tier_labels, self._tier_keys, settings.get("tier"))
 
+        self.context_bias_cb = helper.addItem(
+            wx.CheckBox(page, label="启用文稿/歌词上下文偏置（Qwen3-ASR 推荐，大幅提升唱词与专有名词识别率）(&B)")
+        )
+        self.context_bias_cb.SetValue(bool(settings.get("contextBiasing")))
+
+        self.event_filter_cb = helper.addItem(
+            wx.CheckBox(page, label="过滤纯伴奏、掌声与笑声引发的短幻听误触（SenseVoice 音频事件门控）(&N)")
+        )
+        self.event_filter_cb.SetValue(bool(settings.get("filterNonSpeechEvents")))
+
         helper.addItem(
             wx.StaticText(page, label="提示：本地模型目录、运行环境目录与模型/依赖智能下载已整合至“语音识别与模型管理”页面。")
         )
@@ -588,6 +598,8 @@ class SettingsDialog(wx.Dialog):
             "asioDevice": asio_id,
             "asioChannel": asio_ch,
             "vadMode": self._pick_key(self.vad_choice, self._vad_keys, settings.get("vadMode")),
+            "contextBiasing": self.context_bias_cb.GetValue(),
+            "filterNonSpeechEvents": self.event_filter_cb.GetValue(),
             "tier": self._pick_key(self.tier_choice, self._tier_keys, settings.get("tier")),
         }
         try:

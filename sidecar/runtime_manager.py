@@ -2,10 +2,9 @@
 
 核心特性：
 1. 轻量档（core）：SenseVoiceSmall + FireRedASR-AED-L 共用（numpy, sounddevice, soxr, sherpa-onnx）；
-2. Whisper 轻量档（whisper）：Faster-Whisper Large-v3-Turbo（faster-whisper + ctranslate2，免装 2.5GB PyTorch）；
-3. 完整 CUDA 档（full）：8 线程分片断点续传下载 CUDA 12.6 版 PyTorch wheel（cn_direct 优先走南大/阿里云国内镜像绕过代理！），
+2. 完整 CUDA 档（full）：8 线程分片断点续传下载 CUDA 12.6 版 PyTorch wheel（cn_direct 优先走南大/阿里云国内镜像绕过代理！），
    按“--no-deps qwen-asr → 本地 CUDA wheel → 其余固定依赖”安全顺序安装并自动复核修复；
-4. 磁盘缓存管理与基于本机 GPU/显存的自动模型勾选推荐。
+3. 磁盘缓存管理与基于本机 GPU/显存的自动模型勾选推荐。
 """
 from __future__ import annotations
 
@@ -31,7 +30,6 @@ from .parallel_download import USER_AGENT, download_parallel
 BASE_PACKAGES = ("numpy", "sounddevice", "soxr")
 SHERPA_PACKAGES = ("sherpa-onnx", "sherpa-onnx-core")
 CORE_PACKAGES = (*BASE_PACKAGES, *SHERPA_PACKAGES)
-WHISPER_PACKAGES = ("faster-whisper", "ctranslate2")
 FULL_EXTRA_PACKAGES = ("torch", "transformers", "accelerate", "qwen-asr", "librosa", "soundfile", "nagisa")
 QWEN_PACKAGES = FULL_EXTRA_PACKAGES
 
@@ -45,18 +43,16 @@ CN_PYPI_HOST = "pypi.tuna.tsinghua.edu.cn"
 CUDA_TAG = "cu126"
 DEFAULT_WHEEL_CACHE = DEFAULT_DATA_ROOT / "wheel-cache"
 
-TIER_ORDER = ("low", "firered", "whisper", "medium", "high")
+TIER_ORDER = ("low", "firered", "medium", "high")
 TIER_RUNTIME_KIND = {
     "low": "sensevoice",
     "firered": "firered",
-    "whisper": "whisper",
     "medium": "qwen",
     "high": "qwen",
 }
 TIER_DISPLAY_SHORT = {
     "low": "轻量档",
     "firered": "FireRedASR",
-    "whisper": "Whisper Turbo",
     "medium": "平衡档",
     "high": "高精度档",
 }
@@ -75,14 +71,12 @@ def requirement_pins(profile: str = "full") -> dict[str, str]:
         files = [root / "requirements-base.txt"]
     elif profile == "sherpa":
         files = [root / "requirements-sherpa.txt"]
-    elif profile == "whisper":
-        files = [root / "requirements-whisper.txt"]
     elif profile == "qwen":
         files = [root / "requirements-qwen.txt"]
     elif profile == "core":
         files = [root / "requirements-base.txt", root / "requirements-sherpa.txt"]
     else:
-        # full = 基础音频层 + Qwen 组（绝不混入未选中的 sherpa-onnx 或 faster-whisper！）
+        # full = 基础音频层 + Qwen 组（绝不混入未选中的 sherpa-onnx！）
         files = [root / "requirements-base.txt", root / "requirements-qwen.txt"]
     pins: dict[str, str] = {}
     for req_file in files:
@@ -108,7 +102,6 @@ def _pkg_info(dist_name: str, expected_version: str = "") -> dict:
         "sherpa-onnx": "sherpa_onnx",
         "sherpa-onnx-core": None,
         "qwen-asr": "qwen_asr",
-        "faster-whisper": "faster_whisper",
     }
     mod_name = mod_map.get(dist_name, dist_name.replace("-", "_"))
     importable: bool | None = None
@@ -299,15 +292,13 @@ def runtime_status(wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE) -> dict:
     pins = {
         **requirement_pins("base"),
         **requirement_pins("sherpa"),
-        **requirement_pins("whisper"),
         **requirement_pins("qwen"),
     }
-    all_pkgs = (*BASE_PACKAGES, *SHERPA_PACKAGES, *WHISPER_PACKAGES, *QWEN_PACKAGES)
+    all_pkgs = (*BASE_PACKAGES, *SHERPA_PACKAGES, *QWEN_PACKAGES)
     pkgs = {name: _pkg_info(name, pins.get(name, "")) for name in all_pkgs}
     gpu = _probe_gpu_safe()
     base_ready = all(pkgs[name]["verified"] for name in BASE_PACKAGES)
     sherpa_ready = base_ready and all(pkgs[name]["verified"] for name in SHERPA_PACKAGES)
-    whisper_ready = base_ready and all(pkgs[name]["verified"] for name in WHISPER_PACKAGES)
     qwen_ready = base_ready and all(pkgs[name]["verified"] for name in QWEN_PACKAGES)
     disk = shutil.disk_usage(Path(sys.prefix))
     base = {
@@ -317,7 +308,6 @@ def runtime_status(wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE) -> dict:
         "baseReady": base_ready,
         "sherpaReady": sherpa_ready,
         "coreReady": sherpa_ready,
-        "whisperReady": whisper_ready,
         "qwenReady": qwen_ready,
         "fullReady": qwen_ready,
         "cudaReady": bool(qwen_ready and gpu["cudaAvailable"]),
@@ -571,7 +561,7 @@ def install_profile(
     wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE,
     cuda_index_url: str | None = None,
 ) -> dict:
-    """按严格最小单元安装依赖：base / sherpa / whisper / qwen（兼容 core / full 别名）。"""
+    """按严格最小单元安装依赖：base / sherpa / qwen（兼容 core / full 别名）。"""
     root = _resource_root()
     if profile == "base":
         _pip_install(
@@ -591,13 +581,6 @@ def install_profile(
         _pip_install(
             ["--prefer-binary", "-r", str(root / "requirements-core.txt")],
             on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="轻量核心依赖（SenseVoice / FireRedASR）",
-        )
-        return _fresh_status()
-
-    if profile == "whisper":
-        _pip_install(
-            ["--prefer-binary", "-r", str(root / "requirements-whisper.txt")],
-            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="Faster-Whisper 轻量引擎",
         )
         return _fresh_status()
 
@@ -638,7 +621,7 @@ def install_profile(
             on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="CUDA PyTorch 及其基础依赖",
         )
 
-    # 4. 安装该组其余固定依赖（排除 torch 与 qwen-asr，防止覆盖 CUDA torch，且绝不混入 sherpa/whisper）
+    # 4. 安装该组其余固定依赖（排除 torch 与 qwen-asr，防止覆盖 CUDA torch，且绝不混入 sherpa）
     remaining = [f"{name}=={ver}" for name, ver in pins.items() if name not in {"torch", "qwen-asr"}]
     _pip_install(
         ["--prefer-binary", "--extra-index-url", extra_idx, *remaining],
@@ -663,7 +646,7 @@ def plan_smart_deployment(
     rt_status: dict | None,
     models_info: dict | None,
 ) -> dict:
-    """根据用户多选的模型档位，按 4 个正交单元（base / sherpa / whisper / qwen）严格计算最小依赖并集。"""
+    """根据用户多选的模型档位，按 3 个正交单元（base / sherpa / qwen）严格计算最小依赖并集。"""
     wanted = {str(t).strip().lower() for t in (tiers or [])}
     selected = [t for t in TIER_ORDER if t in wanted]
     rt = rt_status or {}
@@ -684,13 +667,11 @@ def plan_smart_deployment(
             "summary": "请先至少勾选一个需要使用的识别模型。",
         }
 
-    needs_sherpa = any(TIER_RUNTIME_KIND[t] in {"sensevoice", "firered"} for t in selected)
-    needs_whisper = any(TIER_RUNTIME_KIND[t] == "whisper" for t in selected)
+    needs_sherpa = any(TIER_RUNTIME_KIND[t] in {"sensevoice", "firered", "sherpa"} for t in selected)
     needs_qwen = any(TIER_RUNTIME_KIND[t] == "qwen" for t in selected)
 
-    base_ok = bool(rt.get("baseReady") or rt.get("sherpaReady") or rt.get("coreReady") or rt.get("whisperReady") or rt.get("qwenReady") or rt.get("fullReady"))
+    base_ok = bool(rt.get("baseReady") or rt.get("sherpaReady") or rt.get("coreReady") or rt.get("qwenReady") or rt.get("fullReady"))
     sherpa_ok = bool(rt.get("sherpaReady") if "sherpaReady" in rt else rt.get("coreReady"))
-    whisper_ok = bool(rt.get("whisperReady"))
     qwen_ok = bool(rt.get("qwenReady") if "qwenReady" in rt else rt.get("fullReady"))
 
     runtime_profiles: list[str] = []
@@ -701,9 +682,6 @@ def plan_smart_deployment(
     if needs_sherpa and not sherpa_ok:
         runtime_profiles.append("sherpa")
         est_rt_bytes += int(0.03 * (1024 ** 3))
-    if needs_whisper and not whisper_ok:
-        runtime_profiles.append("whisper")
-        est_rt_bytes += int(0.08 * (1024 ** 3))
     if needs_qwen and not qwen_ok:
         runtime_profiles.append("qwen")
         est_rt_bytes += int(3.0 * (1024 ** 3))
@@ -721,8 +699,6 @@ def plan_smart_deployment(
         parts.append("公共音频基础包（约 15 MB）")
     if "sherpa" in runtime_profiles:
         parts.append("ONNX 引擎（sherpa-onnx，约 21 MB）")
-    if "whisper" in runtime_profiles:
-        parts.append("Faster-Whisper 轻量引擎（约 80 MB）")
     if "qwen" in runtime_profiles:
         parts.append("高速下载 CUDA Torch + Qwen3-ASR 引擎")
 

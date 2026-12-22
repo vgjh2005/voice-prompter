@@ -24,7 +24,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR.parent))
 
-from sidecar.asr import TextDeduplicator, create_asr
+from sidecar.asr import TextDeduplicator, create_asr, is_non_speech_hallucination
 from sidecar.config import DEFAULT_MODEL_DIR, HEARTBEAT_SECONDS, SAMPLE_RATE, STEP_SECONDS, WINDOW_SECONDS
 from sidecar.downloader import ModelDownloader
 from sidecar.lyrics_service import fetch_online_lyrics, resolve_acr_matches_to_lyrics, search_online_lyrics
@@ -46,6 +46,10 @@ class SidecarServer:
         self._microphone = "released"
         self._actual_tier = "low"
         self._language = "auto"
+        self._context_text = ""
+        self._context_biasing = True
+        self._filter_non_speech = True
+        self._cpu_threads = 0
 
         self._asr = None
         self._asr_key: tuple[str, str] | None = None
@@ -123,7 +127,7 @@ class SidecarServer:
                     pass
                 self._asr = None
                 self._asr_key = None
-            engine = create_asr(chosen_tier, path)
+            engine = create_asr(chosen_tier, path, threads=(self._cpu_threads or None))
             engine.warmup()
             self._asr = engine
             self._asr_key = key
@@ -175,6 +179,11 @@ class SidecarServer:
                 return
             self._language = cfg.get("language", "auto")
             self._vad_mode = cfg.get("vadMode", "adaptive")
+            self._context_text = str(cfg.get("context") or "")
+            if "contextBiasing" in cfg:
+                self._context_biasing = bool(cfg.get("contextBiasing"))
+            if "filterNonSpeechEvents" in cfg:
+                self._filter_non_speech = bool(cfg.get("filterNonSpeechEvents"))
             vad = self._get_vad()
             vad.set_mode(self._vad_mode)
             self._dedup.reset()
@@ -219,8 +228,9 @@ class SidecarServer:
         from sidecar.vad import normalize_gain_for_asr
         min_samples = int(SAMPLE_RATE * 0.55)
         vad = self._get_vad()
+        sleep_step = STEP_SECONDS
         while not self._worker_stop.is_set() and not self._shutdown.is_set() and session_id == self._session_id:
-            time.sleep(STEP_SECONDS)
+            time.sleep(sleep_step)
             if self._worker_stop.is_set() or session_id != self._session_id:
                 break
             with self._buffer_lock:
@@ -228,14 +238,22 @@ class SidecarServer:
                     continue
                 window = self._buffer.copy()
             if not vad.is_voice_active(window[-int(SAMPLE_RATE * 0.8):]):
+                sleep_step = STEP_SECONDS
                 continue
             asr = self._asr
             if asr is None:
                 break
+            ctx = self._context_text if self._context_biasing else ""
+            t0 = time.monotonic()
             try:
-                result = asr.transcribe(normalize_gain_for_asr(window), language=self._language)
+                result = asr.transcribe(normalize_gain_for_asr(window), language=self._language, context=ctx)
             except Exception as exc:
                 self.writer.send("error", session=session_id, code="asr", fatal=False, message=f"识别异常：{exc}")
+                continue
+            elapsed = time.monotonic() - t0
+            # 当弱 CPU 跑 FireRedASR 单次推理耗时超过基础步进时，平滑放宽下一次等待避免 CPU 长期满载积压。
+            sleep_step = min(1.0, max(STEP_SECONDS, elapsed * 0.45)) if elapsed > STEP_SECONDS else STEP_SECONDS
+            if self._filter_non_speech and is_non_speech_hallucination(result):
                 continue
             if not result.text:
                 continue
@@ -249,6 +267,8 @@ class SidecarServer:
                 sequence=self._sequence,
                 text=new_text,
                 language=result.language,
+                event=result.event,
+                emotion=result.emotion,
             )
 
     def _start_input_test(self, cfg: dict, request_id: int) -> None:
@@ -601,6 +621,10 @@ class SidecarServer:
             )
             return True
 
+        if action == "updateContext":
+            self._context_text = str(cmd.get("context") or "")
+            return True
+
         if action == "configure":
             cfg = cmd.get("config") or {}
             if "language" in cfg:
@@ -609,6 +633,12 @@ class SidecarServer:
                 self._vad_mode = str(cfg["vadMode"])
                 if self._vad is not None:
                     self._vad.set_mode(self._vad_mode)
+            if "context" in cfg:
+                self._context_text = str(cfg["context"] or "")
+            if "contextBiasing" in cfg:
+                self._context_biasing = bool(cfg["contextBiasing"])
+            if "filterNonSpeechEvents" in cfg:
+                self._filter_non_speech = bool(cfg["filterNonSpeechEvents"])
             return True
 
         if action == "listDevices":
@@ -805,7 +835,6 @@ class SidecarServer:
                     prof_names = {
                         "base": "公共音频基础包（numpy/sounddevice/soxr）",
                         "sherpa": "ONNX 引擎（SenseVoice / FireRedASR）",
-                        "whisper": "Faster-Whisper 轻量引擎",
                         "qwen": "Qwen3-ASR 完整 CUDA 引擎",
                         "core": "轻量核心依赖",
                         "full": "完整 CUDA 依赖",
