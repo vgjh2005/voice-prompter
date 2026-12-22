@@ -136,7 +136,6 @@ DEFAULTS = {
     "recognizerRuntimeDirectory": DEFAULT_RUNTIME_DIR,
     "documentDirectory": "",
     "downloadMirror": "cn_direct",
-    "announceDeployProgress": True,
 }
 
 MATCH_CONFIG = {

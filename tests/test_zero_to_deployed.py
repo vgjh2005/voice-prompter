@@ -778,22 +778,7 @@ def test_five_recommendations_e2e():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # 4) NVDA 阶段与 25%/50%/75% 节流进度播报
-    from voicePrompter.core.deploy_progress import DeployProgressAnnouncer
-    ann = DeployProgressAnnouncer()
-    assert ann.on_stage("plan", "计划") is None
-    assert ann.on_stage("runtime", "正在部署完整 CUDA 依赖…") == "正在部署完整 CUDA 依赖…"
-    assert ann.on_stage("runtime", "正在部署完整 CUDA 依赖…") is None  # 去重不刷屏
-    assert ann.on_runtime_text("8 线程下载 CUDA PyTorch：12%（300 / 2500 MiB）") is None
-    assert ann.on_runtime_text("8 线程下载 CUDA PyTorch：26%（650 / 2500 MiB）") == "CUDA PyTorch 下载已完成 25%"
-    assert ann.on_runtime_text("8 线程下载 CUDA PyTorch：30%（750 / 2500 MiB）") is None
-    assert ann.on_runtime_text("8 线程下载 CUDA PyTorch：52%（1300 / 2500 MiB）") == "CUDA PyTorch 下载已完成 50%"
-    assert ann.on_model_progress("firered", 24) is None
-    assert ann.on_model_progress("firered", 25) == "FireRedASR 模型下载已完成 25%"
-    assert ann.on_model_progress("firered", 40) is None
-    assert ann.on_model_progress("firered", 78) == "FireRedASR 模型下载已完成 75%"
-
-    # 5) 基于本机硬件的自动勾选推荐（含无 PyTorch 仅由 nvidia-smi 检测到硬件显卡的场景）
+    # 4) 基于本机硬件的自动勾选推荐（含无 PyTorch 仅由 nvidia-smi 检测到硬件显卡的场景）
     rec_8g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "GTX 1070", "vramGiB": 8.0}, "diskFreeGiB": 100.0})
     assert rec_8g["tiers"] == ["high"] and rec_8g["enoughDisk"] is True
     rec_8g_notorch = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "hardwareDetected": True, "name": "GTX 1070", "vramGiB": 8.0}, "diskFreeGiB": 100.0})
@@ -906,7 +891,7 @@ def run_all() -> None:
     test_smart_deploy_planner_and_multi_select()
     print("  [通过] 阶段 6：单页多选智能部署规划 + Sidecar smartDeploy 全链路 + 重复点击 0 流量跳过")
     test_five_recommendations_e2e()
-    print("  [通过] 阶段 7：5 项扩展能力（国内免代理直连、FireRed/Whisper 新模型、空间清理、25% 节流播报、硬件推荐）")
+    print("  [通过] 阶段 7：扩展能力（国内免代理直连、FireRed/Whisper 新模型、空间清理、硬件推荐）")
     test_strict_runtime_isolation_and_standalone_bootstrap()
     print("  [通过] 阶段 8：指定目录严格隔离（绝不借用系统 Python）+ 从零独立 Python 引导与校验")
 

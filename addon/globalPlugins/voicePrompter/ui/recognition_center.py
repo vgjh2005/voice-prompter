@@ -146,17 +146,7 @@ class RecognitionCenterDialog(wx.Dialog):
         self.mirror_choice.Bind(wx.EVT_CHOICE, self._on_mirror_changed)
         mirror_row.Add(mirror_lbl, 0, wx.ALIGN_CENTER_VERTICAL | wx.RIGHT, 8)
         mirror_row.Add(self.mirror_choice, 1, wx.EXPAND)
-        dir_inner.Add(mirror_row, 0, wx.EXPAND | wx.BOTTOM, 6)
-
-        self.announce_progress_cb = wx.CheckBox(
-            page, label="部署与下载时按阶段与 25% 节点自动语音播报进度（不刷屏）(&V)",
-        )
-        self.announce_progress_cb.SetValue(bool(settings.get("announceDeployProgress")))
-        self.announce_progress_cb.Bind(
-            wx.EVT_CHECKBOX,
-            lambda _e: settings.update({"announceDeployProgress": bool(self.announce_progress_cb.GetValue())}),
-        )
-        dir_inner.Add(self.announce_progress_cb, 0, wx.EXPAND)
+        dir_inner.Add(mirror_row, 0, wx.EXPAND)
         dir_box.Add(dir_inner, 1, wx.EXPAND | wx.ALL, 6)
         main.Add(dir_box, 0, wx.EXPAND | wx.BOTTOM, 8)
 
@@ -336,7 +326,7 @@ class RecognitionCenterDialog(wx.Dialog):
             steps.append("安装 Faster-Whisper 轻量引擎（约 80 MB）")
             est_rt_bytes += int(0.08 * (1024 ** 3))
         if needs_qwen and not qwen_ok:
-            steps.append("8 线程安装 Qwen3-ASR 完整 CUDA 引擎")
+            steps.append("高速下载并安装 Qwen3-ASR 完整 CUDA 引擎")
             est_rt_bytes += int(3.0 * (1024 ** 3))
 
         missing = [t for t in selected if not (self._models.get(t) or {}).get("valid")]
@@ -346,7 +336,7 @@ class RecognitionCenterDialog(wx.Dialog):
             mb = total_model_bytes / (1024 * 1024)
             size_str = f"{mb / 1024:.2f} GB" if mb >= 1024 else f"{mb:.0f} MB"
             miss_str = "、".join(TIER_SHORT[t] for t in missing)
-            steps.append(f"8 线程下载 {miss_str}（约 {size_str}）")
+            steps.append(f"高速下载 {miss_str}（约 {size_str}）")
 
         if not steps:
             self.plan_label.SetLabel(f"智能部署计划：已选 {sel_str} — 所需运行库与模型文件均已就绪，无需重复下载。")
@@ -605,7 +595,7 @@ class RecognitionCenterDialog(wx.Dialog):
 
     def show_runtime_progress(self, text: str) -> None:
         if not self._closed and text:
-            prefix = "正在 8 线程下载 CUDA PyTorch" if "8 线程下载 CUDA PyTorch" in text else ""
+            prefix = "正在高速下载 CUDA PyTorch" if "高速下载 CUDA PyTorch" in text else ""
             self._set_progress(text, replace_prefix=prefix)
 
     def show_download_progress(self, event: dict) -> None:
@@ -622,7 +612,7 @@ class RecognitionCenterDialog(wx.Dialog):
         done_mb = (event.get("downloadedBytes") or 0) / (1024 * 1024)
         tot_mb = (event.get("totalBytes") or 0) / (1024 * 1024)
         t_name = TIER_SHORT.get(tier, tier)
-        prefix = f"正在 8 线程下载 {t_name} — {fname}："
+        prefix = f"正在高速下载 {t_name} — {fname}："
         msg = f"{prefix}{pct}%（{done_mb:.1f} / {tot_mb:.1f} MiB）"
         self._set_progress(msg, percent=pct, replace_prefix=prefix)
 

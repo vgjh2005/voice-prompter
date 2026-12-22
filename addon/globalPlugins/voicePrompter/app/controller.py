@@ -38,7 +38,6 @@ from ..config import (
     UI_POLL_MS,
     VALID_MODES,
 )
-from ..core.deploy_progress import DeployProgressAnnouncer
 from ..core.document import DocumentError, TimedDocument, load_text_file
 from ..core.language import LanguageTracker, parse_voice_command
 from ..core.matcher import HybridMatcher
@@ -124,7 +123,6 @@ class PrompterController:
         self._song_dialog = None
         self._modal_open = False
         self._pending_timers: list = []
-        self._deploy_announcer = DeployProgressAnnouncer()
         self._bootstrap_cancel = None
 
         # 会话与剪贴板
@@ -812,12 +810,6 @@ class PrompterController:
         if kind == "downloadProgress":
             if self._alive(self._center_dialog):
                 self._center_dialog.show_download_progress(event)
-            if settings.get("announceDeployProgress"):
-                spoken = self._deploy_announcer.on_model_progress(
-                    str(event.get("tier", "")), int(event.get("percent") or 0),
-                )
-                if spoken:
-                    self.announce(spoken)
             return
 
         if kind == "importProgress":
@@ -843,10 +835,6 @@ class PrompterController:
             status_text = str(event.get("status") or "")
             if self._alive(self._center_dialog):
                 self._center_dialog.show_runtime_progress(status_text)
-            if settings.get("announceDeployProgress"):
-                spoken = self._deploy_announcer.on_runtime_text(status_text)
-                if spoken:
-                    self.announce(spoken)
             return
 
         if kind == "runtimeComplete":
@@ -865,16 +853,9 @@ class PrompterController:
         if kind == "deployProgress":
             if self._alive(self._center_dialog):
                 self._center_dialog.show_deploy_progress(event)
-            if settings.get("announceDeployProgress"):
-                spoken = self._deploy_announcer.on_stage(
-                    str(event.get("stage") or ""), str(event.get("message") or ""),
-                )
-                if spoken:
-                    self.announce(spoken)
             return
 
         if kind == "deployComplete":
-            self._deploy_announcer.reset()
             if self._alive(self._center_dialog):
                 self._center_dialog.show_deploy_complete(event)
             if not event.get("models") and event.get("ok"):
@@ -1805,8 +1786,6 @@ class PrompterController:
                     def emit_status(msg: str):
                         if self._alive(self._center_dialog):
                             wx.CallAfter(self._center_dialog.show_deploy_progress, {"stage": "bootstrap", "message": msg})
-                    if settings.get("announceDeployProgress"):
-                        wx.CallAfter(self.announce, f"目标目录尚无独立 Python，正在从零搭建 Python 3.13 运行环境到 {target}")
                     ok, info = bootstrap_standalone_python(
                         target,
                         mirror=active_mirror,
@@ -1882,7 +1861,6 @@ class PrompterController:
         if mirror:
             settings.update({"downloadMirror": mirror})
         active_mirror = settings.get("downloadMirror") or "cn_direct"
-        self._deploy_announcer.reset()
 
         def launch():
             if not self._ensure_sidecar():

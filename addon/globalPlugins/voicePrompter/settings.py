@@ -56,7 +56,6 @@ SPEC = {
     "recognizerRuntimeDirectory": 'string(default="")',
     "documentDirectory": 'string(default="")',
     "downloadMirror": f'string(default="{DEFAULTS["downloadMirror"]}")',
-    "announceDeployProgress": f'boolean(default={DEFAULTS["announceDeployProgress"]})',
 }
 
 _FALLBACK_STORE: dict = deepcopy(DEFAULTS)

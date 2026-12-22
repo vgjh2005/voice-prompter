@@ -432,10 +432,10 @@ def _ensure_torch_wheel(
                     if on_status:
                         mb_done = done / (1024 * 1024)
                         mb_tot = total / (1024 * 1024)
-                        on_status(f"正在 8 线程下载 CUDA PyTorch（{filename}）：{pct}%（{mb_done:.1f} / {mb_tot:.1f} MiB）")
+                        on_status(f"正在高速下载 CUDA PyTorch（{filename}）：{pct}%（{mb_done:.1f} / {mb_tot:.1f} MiB）")
 
             if on_status:
-                on_status(f"开始 8 线程断点续传下载 {filename}{route_note}…")
+                on_status(f"开始高速断点续传下载 {filename}{route_note}…")
             return download_parallel(
                 url, target,
                 expected_sha256=expected_sha,
@@ -724,13 +724,13 @@ def plan_smart_deployment(
     if "whisper" in runtime_profiles:
         parts.append("Faster-Whisper 轻量引擎（约 80 MB）")
     if "qwen" in runtime_profiles:
-        parts.append("8 线程 CUDA Torch + Qwen3-ASR 引擎")
+        parts.append("高速下载 CUDA Torch + Qwen3-ASR 引擎")
 
     if missing_models:
         mb = total_model_bytes / (1024 * 1024)
         size_str = f"{mb / 1024:.2f} GB" if mb >= 1024 else f"{mb:.0f} MB"
         miss_names = "、".join(TIER_DISPLAY_SHORT[t] for t in missing_models)
-        parts.append(f"8 线程下载 {miss_names}（约 {size_str}）")
+        parts.append(f"高速下载 {miss_names}（约 {size_str}）")
 
     if not parts:
         summary = f"已选 {names}：所需最小运行库与模型文件均已就绪，无需重复下载。"
