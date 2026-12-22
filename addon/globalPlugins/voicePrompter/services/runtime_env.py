@@ -776,3 +776,71 @@ def _resolve_runtime_uncached(
         needs_bootstrap=needs_bootstrap,
         target_dir=target_dir,
     )
+
+
+def delete_local_model_tiers(model_dir: str | Path, tiers: list[str] | tuple[str, ...]) -> tuple[list[str], int, list[str]]:
+    """无需运行环境/Sidecar，直接从磁盘删除指定档位模型及其临时分片目录。
+
+    返回 `(removed_tiers, freed_bytes, errors)`。
+    """
+    root = Path(model_dir)
+    removed: list[str] = []
+    freed = 0
+    errors: list[str] = []
+    for raw_tier in tiers:
+        tier = str(raw_tier).strip().lower()
+        if not tier or "/" in tier or "\\" in tier or ".." in tier:
+            continue
+        existed = False
+        tier_err = False
+        for folder in (root / tier, root / ".staging" / tier, root / ".staging" / f"{tier}-import"):
+            if not folder.exists():
+                continue
+            existed = True
+            for item in folder.rglob("*"):
+                if item.is_file():
+                    try:
+                        freed += item.stat().st_size
+                    except OSError:
+                        pass
+            try:
+                shutil.rmtree(folder)
+            except OSError as exc:
+                tier_err = True
+                errors.append(f"{tier}（{folder.name}）：{exc}")
+        if existed and not tier_err:
+            removed.append(tier)
+    return removed, freed, errors
+
+
+def clear_local_deploy_cache(model_dir: str | Path, wheel_cache_dir: str | Path | None = None) -> tuple[int, list[str]]:
+    """无需运行环境/Sidecar，直接清理本地 wheel-cache 与模型下载分片缓存目录（.staging）。"""
+    cache_root = Path(wheel_cache_dir) if wheel_cache_dir else (Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VoicePrompterV2" / "wheel-cache")
+    staging_root = Path(model_dir) / ".staging"
+    freed = 0
+    errors: list[str] = []
+
+    if cache_root.is_dir():
+        for item in list(cache_root.rglob("*")):
+            if item.is_file():
+                try:
+                    sz = item.stat().st_size
+                    item.unlink()
+                    freed += sz
+                except OSError as exc:
+                    errors.append(f"{item.name}：{exc}")
+
+    if staging_root.exists():
+        for item in staging_root.rglob("*"):
+            if item.is_file():
+                try:
+                    freed += item.stat().st_size
+                except OSError:
+                    pass
+        try:
+            shutil.rmtree(staging_root)
+        except OSError as exc:
+            errors.append(f".staging：{exc}")
+
+    return freed, errors
+

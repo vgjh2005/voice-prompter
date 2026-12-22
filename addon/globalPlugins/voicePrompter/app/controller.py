@@ -53,7 +53,9 @@ from ..services.runtime_env import (
     DEFAULT_MANAGED_RUNTIME_DIR,
     bootstrap_standalone_python,
     check_wipe_safety,
+    clear_local_deploy_cache,
     clear_runtime_cache,
+    delete_local_model_tiers,
     resolve_runtime,
     wipe_runtime_directory,
 )
@@ -2052,17 +2054,53 @@ class PrompterController:
         )
 
     def clear_deploy_cache(self, model_dir: str, runtime_dir: str) -> None:
-        def launch():
-            if self._ensure_sidecar():
-                self._sidecar.send(
-                    make_command(
-                        "clearCache",
-                        request_id=self._next_request_id(),
-                        modelDirectory=settings.get("modelDirectory"),
-                    )
-                )
+        model_dir = (model_dir or "").strip() or (settings.get("modelDirectory") or "")
+        runtime_dir = (runtime_dir or "").strip()
+        if model_dir != (settings.get("modelDirectory") or "").strip():
+            settings.update({"modelDirectory": model_dir})
+        if runtime_dir != (settings.get("recognizerRuntimeDirectory") or "").strip():
+            settings.update({"recognizerRuntimeDirectory": runtime_dir})
+            clear_runtime_cache()
 
-        self.apply_deployment_directories(model_dir, runtime_dir, on_ready=launch)
+        # 若 Sidecar 正在运行，通过 Sidecar 清理并同步刷新；若运行环境为空/未启动，直接本地离线清理，绝不卡死在无 Python 报错！
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(
+                make_command(
+                    "clearCache",
+                    request_id=self._next_request_id(),
+                    modelDirectory=model_dir,
+                )
+            )
+            return
+
+        import threading
+
+        def worker():
+            freed, errs = clear_local_deploy_cache(model_dir)
+            sel = self.runtime_selection()
+            rt_st = self._offline_runtime_status(sel) if not sel.ready else None
+            models = self._offline_inspect_models(model_dir)
+            if errs:
+                msg = f"缓存部分清理失败：{'；'.join(errs)}"
+            else:
+                msg = f"已清理安装与临时分片缓存，共释放 {freed / (1024 * 1024):.1f} MB 空间"
+
+            def finish_on_ui():
+                if not self.ready:
+                    return
+                if self._alive(self._center_dialog):
+                    payload = {"kind": "cache", "freedBytes": freed, "models": models, "message": msg}
+                    if rt_st is not None:
+                        payload["runtime"] = rt_st
+                    self._center_dialog.show_space_cleaned(payload)
+                if sel.ready:
+                    self.refresh_runtime_status()
+                    self.refresh_models()
+                self.announce(msg)
+
+            wx.CallAfter(finish_on_ui)
+
+        threading.Thread(target=worker, name="VP2ClearCacheLocal", daemon=True).start()
 
     def check_runtime_wipe_target(self, runtime_dir: str) -> tuple[bool, str]:
         target = (runtime_dir or "").strip() or str(DEFAULT_MANAGED_RUNTIME_DIR)
@@ -2121,19 +2159,60 @@ class PrompterController:
         if not selected:
             self.announce("请先勾选要删除的模型")
             return
+        model_dir = (model_dir or "").strip() or (settings.get("modelDirectory") or "")
+        runtime_dir = (runtime_dir or "").strip()
+        if model_dir != (settings.get("modelDirectory") or "").strip():
+            settings.update({"modelDirectory": model_dir})
+        if runtime_dir != (settings.get("recognizerRuntimeDirectory") or "").strip():
+            settings.update({"recognizerRuntimeDirectory": runtime_dir})
+            clear_runtime_cache()
 
-        def launch():
-            if self._ensure_sidecar():
-                self._sidecar.send(
-                    make_command(
-                        "deleteModels",
-                        request_id=self._next_request_id(),
-                        tiers=selected,
-                        modelDirectory=settings.get("modelDirectory"),
-                    )
+        # 若 Sidecar 正在运行，优先由 Sidecar 先释放模型文件句柄再删；若运行环境尚未初始化或未启动，直接本地离线删除！
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(
+                make_command(
+                    "deleteModels",
+                    request_id=self._next_request_id(),
+                    tiers=selected,
+                    modelDirectory=model_dir,
                 )
+            )
+            return
 
-        self.apply_deployment_directories(model_dir, runtime_dir, on_ready=launch)
+        import threading
+
+        def worker():
+            removed, freed, errs = delete_local_model_tiers(model_dir, selected)
+            sel = self.runtime_selection()
+            rt_st = self._offline_runtime_status(sel) if not sel.ready else None
+            models = self._offline_inspect_models(model_dir)
+            if errs:
+                msg = f"删除模型遇到文件占用或权限错误：{'；'.join(errs)}"
+            elif removed:
+                msg = f"已删除 {len(removed)} 个模型（{', '.join(removed)}），共释放 {freed / (1024 * 1024):.1f} MB 空间"
+            else:
+                msg = "所选模型尚未下载，无需删除"
+
+            def finish_on_ui():
+                if not self.ready:
+                    return
+                if self._alive(self._center_dialog):
+                    if errs:
+                        self._center_dialog.show_deploy_error(msg)
+                        self._center_dialog.show_models(models)
+                    else:
+                        payload = {"kind": "models", "tiers": removed, "freedBytes": freed, "models": models, "message": msg}
+                        if rt_st is not None:
+                            payload["runtime"] = rt_st
+                        self._center_dialog.show_space_cleaned(payload)
+                if sel.ready:
+                    self.refresh_runtime_status()
+                    self.refresh_models()
+                self.announce(msg)
+
+            wx.CallAfter(finish_on_ui)
+
+        threading.Thread(target=worker, name="VP2DeleteModelsLocal", daemon=True).start()
 
     def cancel_deploy(self) -> None:
         if self._bootstrap_cancel is not None:

@@ -866,6 +866,21 @@ def test_strict_runtime_isolation_and_standalone_bootstrap():
         (wipe_dir / "Lib" / "site-packages" / "pkg.py").write_bytes(b"q" * 2048)
         ok_w, freed_w, _msg_w = re_mod.wipe_runtime_directory(str(wipe_dir))
         assert ok_w is True and freed_w == 3072 and wipe_dir.is_dir() and list(wipe_dir.iterdir()) == []
+
+        # 回归测试：清空运行环境目录（0 Python / 无 Sidecar）后，仍可直接离线删除本地模型与清理缓存！
+        off_models = tmp / "offline-models"
+        (off_models / "firered").mkdir(parents=True)
+        (off_models / "firered" / "encoder.int8.onnx").write_bytes(b"e" * 4096)
+        (off_models / ".staging" / "firered").mkdir(parents=True)
+        (off_models / ".staging" / "firered" / "part.tmp").write_bytes(b"p" * 1024)
+        off_cache = tmp / "offline-wheel-cache"
+        off_cache.mkdir()
+        (off_cache / "torch.whl").write_bytes(b"w" * 2048)
+
+        rem, freed_m, errs_m = re_mod.delete_local_model_tiers(off_models, ["firered"])
+        assert rem == ["firered"] and freed_m == 5120 and not errs_m and not (off_models / "firered").exists()
+        freed_c, errs_c = re_mod.clear_local_deploy_cache(off_models, wheel_cache_dir=off_cache)
+        assert freed_c == 2048 and not errs_c and not (off_models / ".staging").exists()
     finally:
         re_mod.clear_runtime_cache()
         shutil.rmtree(tmp, ignore_errors=True)
