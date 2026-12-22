@@ -6,7 +6,8 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Local build outputs, PyInstaller hosts, and packaged addons (published via GitHub Releases)
+# Local build outputs, PyInstaller hosts, portable NVDA test copy, and packaged addons (published via GitHub Releases)
+.nvda/
 .build/
 .build_runtime/
 .build-runtime/
