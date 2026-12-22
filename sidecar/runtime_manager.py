@@ -414,11 +414,14 @@ def _pip_install(
     cancel_event: threading.Event | None = None,
     *,
     mirror: str = "cn_direct",
+    stage_label: str = "",
 ) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("依赖安装已取消")
     extra_args: list[str] = []
     env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PIP_PROGRESS_BAR"] = "off"
     if mirror == "cn_direct":
         extra_args = ["-i", CN_PYPI_INDEX, "--trusted-host", CN_PYPI_HOST]
         # 清空代理环境变量，使国内清华源 100% 直连，不消耗代理流量！
@@ -426,27 +429,40 @@ def _pip_install(
             env.pop(key, None)
 
     cmd = [
-        sys.executable, "-m", "pip", "install",
-        "--disable-pip-version-check", "--no-warn-script-location",
+        sys.executable, "-u", "-m", "pip", "install",
+        "--disable-pip-version-check", "--no-warn-script-location", "--progress-bar", "off",
         *extra_args, *arguments,
     ]
     if on_status:
         route_note = "（清华国内直连）" if mirror == "cn_direct" else ""
-        on_status(f"正在安装{route_note}：{' '.join(arguments[:5])}")
+        label = stage_label or "运行库依赖"
+        on_status(f"正在准备安装{label}{route_note}…")
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    # 关键修复：必须传 stdin=subprocess.DEVNULL！
+    # 否则在 Windows 上子进程继承 Sidecar 正在 ReadFile 阻塞的同步 stdin 管道，会导致 pip 在 0.03s CPU 处内核死锁！
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", env=env, creationflags=creationflags,
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1, env=env, creationflags=creationflags,
     )
     try:
         assert proc.stdout is not None
+        step_pct = 5
         for line in proc.stdout:
             if cancel_event is not None and cancel_event.is_set():
                 proc.terminate()
                 raise InterruptedError("依赖安装已取消")
             text = _format_pip_line_cn(line)
             if text and on_status:
-                on_status(text)
+                if text.startswith(("正在解析依赖：", "正在下载依赖包：", "正在复用本地缓存包：", "正在读取本地 wheel：")):
+                    step_pct = min(75, step_pct + 7)
+                    on_status(f"{text}（{step_pct}%）")
+                elif text.startswith("正在安装依赖包："):
+                    step_pct = max(step_pct, 85)
+                    on_status(f"{text}（{step_pct}%）")
+                elif text.startswith("已安装完成："):
+                    on_status(f"{text}（100%）")
+                else:
+                    on_status(text)
         code = proc.wait()
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("依赖安装已取消")
@@ -470,7 +486,7 @@ def _fresh_status() -> dict:
     creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     completed = subprocess.run(
         [sys.executable, str(main_script), "--mode", "runtime-info"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace",
         timeout=30, creationflags=creationflags,
     )
     if completed.returncode == 0 and completed.stdout.strip():
@@ -492,14 +508,14 @@ def install_profile(
     if profile == "core":
         _pip_install(
             ["--prefer-binary", "-r", str(root / "requirements-core.txt")],
-            on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="轻量核心依赖（SenseVoice / FireRedASR）",
         )
         return _fresh_status()
 
     if profile == "whisper":
         _pip_install(
             ["--prefer-binary", "-r", str(root / "requirements-whisper.txt")],
-            on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="Faster-Whisper 轻量引擎",
         )
         return _fresh_status()
 

@@ -460,7 +460,7 @@ def test_zero_dep_runtime_installer_full_cuda_and_core():
             pip_calls: list[list[str]] = []
             fresh_calls = [0]
 
-            def fake_pip(args, on_status=None, cancel_event=None, mirror="cn_direct"):
+            def fake_pip(args, on_status=None, cancel_event=None, mirror="cn_direct", stage_label=""):
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("依赖安装已取消")
                 pip_calls.append(list(args))
@@ -850,6 +850,12 @@ def test_strict_runtime_isolation_and_standalone_bootstrap():
                 python_urls=[(srv.url("/bad-py.zip"), True, "")],
             )
             assert ok_c is False and "取消" in msg_c
+
+        # 回归守卫：sidecar 全部子进程（pip / runtime-info / smtc）必须传入 stdin=subprocess.DEVNULL，防止 Windows 同步管道死锁！
+        rt_src = (ROOT / "sidecar" / "runtime_manager.py").read_text(encoding="utf-8")
+        assert rt_src.count("stdin=subprocess.DEVNULL") >= 2, "runtime_manager.py 子进程必须传 stdin=subprocess.DEVNULL"
+        smtc_src = (ROOT / "sidecar" / "smtc_sync.py").read_text(encoding="utf-8")
+        assert "stdin=subprocess.DEVNULL" in smtc_src, "smtc_sync.py 子进程必须传 stdin=subprocess.DEVNULL"
     finally:
         re_mod.clear_runtime_cache()
         shutil.rmtree(tmp, ignore_errors=True)

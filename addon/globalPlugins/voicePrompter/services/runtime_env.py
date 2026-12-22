@@ -127,7 +127,7 @@ def _probe_python(executable: str) -> BinaryCheck:
                 executable, "-c",
                 "import struct, sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}|{struct.calcsize(\"P\")*8}')",
             ],
-            capture_output=True, text=True, timeout=8, creationflags=creationflags,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8, creationflags=creationflags,
         )
     except Exception as error:
         return BinaryCheck(path=executable, valid=False, error=f"检测 Python 失败：{error}")
@@ -281,7 +281,7 @@ def _python_has_pip(python_exe: Path) -> bool:
     try:
         res = subprocess.run(
             [str(python_exe), "-m", "pip", "--version"],
-            capture_output=True, text=True, timeout=15, creationflags=creationflags,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, creationflags=creationflags,
         )
         return res.returncode == 0
     except Exception:
@@ -392,14 +392,16 @@ def _bootstrap_pip_into_python(
                 "runpy.run_module('pip', run_name='__main__')"
             )
             env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PIP_PROGRESS_BAR"] = "off"
             if bypass:
                 for k in _PROXY_ENV_KEYS:
                     env.pop(k, None)
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             proc = subprocess.Popen(
-                [str(python_exe), "-c", runner, str(whl_path), *pip_args],
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
+                [str(python_exe), "-u", "-c", runner, str(whl_path), "--progress-bar", "off", *pip_args],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace", bufsize=1,
                 env=env, creationflags=creationflags,
             )
             try:
