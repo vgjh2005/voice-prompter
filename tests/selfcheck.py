@@ -420,9 +420,13 @@ def check_phase2_language_packs_and_mixed_en():
 
 def check_phase4_forced_aligner():
     from sidecar.aligner import (
+        build_enhanced_lrc,
         build_lrc_from_line_times,
+        build_srt,
+        build_vtt,
         clean_lyric_lines,
         format_lrc_timestamp,
+        map_aligned_items_to_aligned_lines,
         map_aligned_items_to_lines,
         resolve_aligner_language,
     )
@@ -433,26 +437,63 @@ def check_phase4_forced_aligner():
     assert resolve_aligner_language("yue") == "Cantonese"
     assert resolve_aligner_language("ja", {"ja": {"aligner": "Japanese"}}) == "Japanese"
 
-    raw = "[00:01.00]后来 我总算学会了如何去爱\n\nBaby 可惜你早已远去\n后来 我总算学会了如何去爱\n"
+    raw = "[00:01.00]<00:01.00>后来 我总算学会了如何去爱<00:08.00>\n\nBaby 可惜你早已远去\n后来 我总算学会了如何去爱\n"
     lines = clean_lyric_lines(raw)
     assert len(lines) == 3
 
-    # 模拟逐字/词时间戳（含重复副歌与中英混排），校验单调精确映射与标准 LRC 回环解析
+    # 模拟逐字/词时间戳（含 8 秒长拖音句 + 仅 1 秒真呼吸间隔 + 20 秒真长间奏 + 重复副歌）
     fake_items = [
-        ("后来", 10.0, 11.2), ("我总算学会了", 11.3, 13.5), ("如何去爱", 13.6, 15.0),
-        ("Baby", 16.5, 17.2), ("可惜你", 17.3, 18.8), ("早已远去", 18.9, 20.4),
+        ("后来", 10.0, 12.0), ("我总算学会了", 12.1, 15.0), ("如何去爱", 15.1, 18.0),
+        ("Baby", 19.0, 19.7), ("可惜你", 19.8, 21.0), ("早已远去", 21.1, 22.5),
         ("后来", 42.0, 43.1), ("我总算学会了", 43.2, 45.0), ("如何去爱", 45.1, 47.0),
     ]
+    aligned = map_aligned_items_to_aligned_lines(lines, fake_items, total_duration=55.0)
     mapped = map_aligned_items_to_lines(lines, fake_items, total_duration=55.0)
-    assert len(mapped) == 3
-    assert abs(mapped[0][0] - 10.0) < 0.05
-    assert abs(mapped[1][0] - 16.5) < 0.05
-    assert abs(mapped[2][0] - 42.0) < 0.05, f"重复副歌必须单调对齐到第二次出现的时间：{mapped}"
+    assert len(aligned) == 3 and len(mapped) == 3
+    assert abs(aligned[0].start_time - 10.0) < 0.05 and abs(aligned[0].end_time - 18.0) < 0.05
+    assert abs(aligned[1].start_time - 19.0) < 0.05 and abs(aligned[1].end_time - 22.5) < 0.05
+    assert abs(aligned[2].start_time - 42.0) < 0.05, f"重复副歌必须单调对齐到第二次出现的时间：{aligned}"
 
+    # 1. 标准 LRC 回环解析
     lrc = build_lrc_from_line_times(mapped, title="后来", artist="刘若英")
-    doc = TimedDocument(lrc, mode="singing_accompaniment")
-    assert doc.is_timed and len(doc) == 3 and doc.title == "后来"
-    assert abs((doc.utterances[2].start_time or 0.0) - 42.0) < 0.05
+    doc_std = TimedDocument(lrc, mode="singing_accompaniment")
+    assert doc_std.is_timed and len(doc_std) == 3 and doc_std.title == "后来"
+    assert doc_std.utterances[0].has_exact_end is False
+
+    # 2. 增强逐字 LRC：验证读屏文本不含 `<mm:ss.xx>`、保留精确 `end_time`，且能区分“8秒长唱句”与“真长间奏”！
+    enh_lrc = build_enhanced_lrc(aligned, title="后来", artist="刘若英")
+    assert "<00:10.00>" in enh_lrc and "<00:18.00>" in enh_lrc
+    doc_enh = TimedDocument(enh_lrc, mode="singing_accompaniment")
+    assert doc_enh.is_timed and len(doc_enh) == 3
+    assert "<" not in doc_enh.utterances[0].text and "后来" in doc_enh.utterances[0].text
+    assert doc_enh.utterances[0].has_exact_end is True and abs((doc_enh.utterances[0].end_time or 0.0) - 18.0) < 0.05
+    # 第 0 句唱了 8 秒（10s~18s），第 1 句 19s 开唱：真实呼吸间隙仅 1.0s（绝不是 9s 假间奏！）
+    assert abs((doc_enh.gap_before(1) or 0.0) - 1.0) < 0.05
+    # 第 1 句 22.5s 唱完，第 2 句 42.0s 开唱：真实间奏 19.5s！
+    assert abs((doc_enh.gap_before(2) or 0.0) - 19.5) < 0.05
+
+    # 验证调度器：18.3s（距第 1 句 19.0s 剩 0.7s）因真实空隙仅 1.0s < 7.0s，绝不误触发间奏提示音，且自动用短提示！
+    sched_enh = LookaheadScheduler()
+    sched_enh.sync_media_timeline(18.3, True, now=500.0)
+    acts_tight = sched_enh.poll(doc_enh, 500.0, voice_id="oneCore|zh", rate=60, length_mode="auto", interlude_threshold=7.0)
+    assert not any(a.kind == "beep" and a.sentence_index == 1 for a in acts_tight), f"长拖音后紧接句不应误发间奏提示音：{acts_tight}"
+    prompt_tight = next((a for a in acts_tight if a.kind == "prompt" and a.sentence_index == 1), None)
+    assert prompt_tight is not None and prompt_tight.short is True, f"紧接句应按真实 1s 呼吸间隙自动缩短提词：{acts_tight}"
+
+    # 41.3s（距第 2 句 42.0s 剩 0.7s）真实间奏 19.5s >= 7.0s，必须正常触发进唱提示音！
+    sched_enh.sync_media_timeline(41.3, True, now=523.0)
+    acts_interlude = sched_enh.poll(doc_enh, 523.0, voice_id="oneCore|zh", rate=60, length_mode="auto", interlude_threshold=7.0)
+    assert any(a.kind == "beep" and a.sentence_index == 2 for a in acts_interlude), f"真实 19.5s 间奏应触发进唱提示音：{acts_interlude}"
+
+    # 3. SRT & WebVTT 导出与 TimedDocument 原生载入解析（自带 exact end_time）
+    srt_text = build_srt(aligned)
+    vtt_text = build_vtt(aligned)
+    assert "00:00:10,000 --> 00:00:18,000" in srt_text
+    assert vtt_text.startswith("WEBVTT") and "00:00:10.000 --> 00:00:18.000" in vtt_text
+    doc_srt = TimedDocument(srt_text, mode="singing_accompaniment")
+    doc_vtt = TimedDocument(vtt_text, mode="singing_accompaniment")
+    assert doc_srt.is_timed and len(doc_srt) == 3 and doc_srt.utterances[0].has_exact_end is True
+    assert doc_vtt.is_timed and len(doc_vtt) == 3 and abs((doc_vtt.gap_before(1) or 0.0) - 1.0) < 0.05
 
 
 def check_exit_safety_guards():

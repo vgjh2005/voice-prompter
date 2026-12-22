@@ -20,6 +20,10 @@ _KATAKANA_START = 0x30A1
 _KATAKANA_END = 0x30F6
 _KANA_OFFSET = 0x30A1 - 0x3041
 _LRC_TIME = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+_INLINE_LRC_TIME = re.compile(r"<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>")
+_SRT_RANGE = re.compile(
+    r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})[.,](\d{1,3})"
+)
 _LRC_META = re.compile(r"^\[(ti|ar|al|by|offset)\s*:(.*)\]$", re.IGNORECASE)
 _CREDIT_LINE = re.compile(
     r"^\s*(?:作词|作曲|编曲|词|曲|原唱|演唱|歌手|制作人|混音|和声|吉他|贝斯|鼓手|钢琴|录音|监制|词曲|OP|SP)\s*[:：]",
@@ -36,8 +40,10 @@ class Utterance:
     index: int
     text: str
     normalized: str
-    start_time: float | None = None   # 秒；纯 TXT 为 None，LRC 为非负浮点数
-    end_time: float | None = None     # 秒；可由下一句 start_time 推算
+    start_time: float | None = None   # 秒；纯 TXT 为 None，LRC/SRT/VTT 为非负浮点数
+    end_time: float | None = None     # 秒；增强 LRC / SRT / VTT 为真实句尾时间，普通 LRC 由下一句 start_time 推算
+    has_exact_end: bool = False       # True 表示 end_time 来自真实字/句尾时间戳（非下一句 start_time 推算）
+    word_timings: tuple[tuple[str, float, float], ...] = ()
 
     @property
     def has_time(self) -> bool:
@@ -88,16 +94,123 @@ def normalize_text(text: str, *, fold_kana: bool = False) -> str:
     return cleaned.lower()
 
 
+def _parse_mmss_match(match: re.Match, offset_seconds: float = 0.0) -> float:
+    minutes = int(match.group(1))
+    seconds = int(match.group(2))
+    frac_str = match.group(3) or "0"
+    if len(frac_str) == 1:
+        frac = int(frac_str) / 10.0
+    elif len(frac_str) == 2:
+        frac = int(frac_str) / 100.0
+    else:
+        frac = int(frac_str[:3]) / 1000.0
+    return max(0.0, minutes * 60.0 + seconds + frac - offset_seconds)
+
+
+def _parse_enhanced_inline(raw_lyric: str, offset_seconds: float = 0.0) -> tuple[str, float | None, tuple[tuple[str, float, float], ...]]:
+    """解析增强逐字 LRC 内的 `<mm:ss.xx>` 标签，返回 `(纯歌词文本, 真实句尾时间或 None, 逐词时间元组)`。"""
+    matches = list(_INLINE_LRC_TIME.finditer(raw_lyric))
+    if not matches:
+        return raw_lyric.strip(), None, ()
+    clean_text = _INLINE_LRC_TIME.sub("", raw_lyric).strip()
+    parsed_points: list[tuple[int, int, float]] = [
+        (m.start(), m.end(), _parse_mmss_match(m, offset_seconds)) for m in matches
+    ]
+    words: list[tuple[str, float, float]] = []
+    exact_end: float | None = None
+    for idx, (_s, e, ts) in enumerate(parsed_points):
+        nxt_s = parsed_points[idx + 1][0] if idx + 1 < len(parsed_points) else len(raw_lyric)
+        seg = raw_lyric[e:nxt_s].strip()
+        if seg:
+            end_t = parsed_points[idx + 1][2] if idx + 1 < len(parsed_points) else ts
+            words.append((seg, round(ts, 3), round(max(ts, end_t), 3)))
+        elif idx == len(parsed_points) - 1:
+            exact_end = round(ts, 3)
+    if exact_end is None and words:
+        last_et = words[-1][2]
+        if last_et > words[0][1]:
+            exact_end = last_et
+    return clean_text, exact_end, tuple(words)
+
+
 def is_lrc_content(text: str) -> bool:
     """判断文本是否为 LRC 时间轴歌词（至少包含 2 个时间戳标记）。"""
     return len(_LRC_TIME.findall(text or "")) >= 2
 
 
+def is_srt_or_vtt_content(text: str) -> bool:
+    """判断文本是否为标准 SRT 或 WebVTT 字幕文件。"""
+    hits = 0
+    for line in (text or "").splitlines():
+        if _SRT_RANGE.match(line):
+            hits += 1
+            if hits >= 1:
+                return True
+    return False
+
+
+def _parse_hms_parts(h_str: str | None, m_str: str, s_str: str, ms_str: str) -> float:
+    hours = int(h_str or 0)
+    minutes = int(m_str)
+    seconds = int(s_str)
+    if len(ms_str) == 1:
+        frac = int(ms_str) / 10.0
+    elif len(ms_str) == 2:
+        frac = int(ms_str) / 100.0
+    else:
+        frac = int(ms_str[:3]) / 1000.0
+    return max(0.0, hours * 3600.0 + minutes * 60.0 + seconds + frac)
+
+
+def parse_srt_or_vtt(text: str) -> tuple[list[Utterance], dict[str, str]]:
+    """解析标准 SRT / WebVTT 字幕，保留每条字幕真实的 `start_time` 与 `end_time`（`has_exact_end=True`）。"""
+    lines = (text or "").splitlines()
+    raw_entries: list[tuple[float, float, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        m = _SRT_RANGE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        st = _parse_hms_parts(m.group(1), m.group(2), m.group(3), m.group(4))
+        et = max(st, _parse_hms_parts(m.group(5), m.group(6), m.group(7), m.group(8)))
+        i += 1
+        body_lines: list[str] = []
+        while i < n and lines[i].strip():
+            # 清理 VTT 内嵌样式标签（如 <c> / <i>）
+            cleaned = re.sub(r"<[^>]+>", "", lines[i]).strip()
+            if cleaned:
+                body_lines.append(cleaned)
+            i += 1
+        body = " ".join(body_lines).strip()
+        if body and normalize_text(body):
+            raw_entries.append((st, et, body))
+
+    if not raw_entries:
+        raise DocumentError("SRT / WebVTT 字幕中未找到有效文本行")
+
+    raw_entries.sort(key=lambda item: item[0])
+    utterances: list[Utterance] = []
+    for idx, (st, et, body) in enumerate(raw_entries[:MAX_UTTERANCES]):
+        utterances.append(
+            Utterance(
+                index=idx,
+                text=body,
+                normalized=normalize_text(body),
+                start_time=round(st, 3),
+                end_time=round(et, 3),
+                has_exact_end=True,
+            )
+        )
+    return utterances, {}
+
+
 def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
-    """解析 LRC 歌词，支持一行多时间戳展开、offset 偏移和元数据提取。"""
+    """解析标准 LRC 与增强逐字 LRC，支持一行多时间戳展开、offset 偏移、精确句尾时间和元数据提取。"""
     metadata: dict[str, str] = {}
     offset_seconds = 0.0
-    raw_entries: list[tuple[float, str]] = []
+    raw_entries: list[tuple[float, str, float | None, tuple[tuple[str, float, float], ...]]] = []
 
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
@@ -120,37 +233,37 @@ def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
         times = list(_LRC_TIME.finditer(line))
         if not times:
             continue
-        lyric = _LRC_TIME.sub("", line).strip()
+        raw_lyric = _LRC_TIME.sub("", line).strip()
+        if not raw_lyric:
+            continue
+        lyric, exact_end, words = _parse_enhanced_inline(raw_lyric, offset_seconds=offset_seconds)
         if not lyric:
             continue
-        # 跳过纯演职员信息行（如 “作词：施人诚”）以免提词器念出无关信息，
-        # 但如果整首歌几乎全是这类行则保留。
+        # 跳过纯演职员信息行（如 “作词：施人诚”）以免提词器念出无关信息
         if _CREDIT_LINE.match(lyric):
             continue
         normalized = normalize_text(lyric)
         if not normalized:
             continue
+        multi = len(times) > 1
         for match in times:
-            minutes = int(match.group(1))
-            seconds = int(match.group(2))
-            frac_str = match.group(3) or "0"
-            if len(frac_str) == 1:
-                frac = int(frac_str) / 10.0
-            elif len(frac_str) == 2:
-                frac = int(frac_str) / 100.0
-            else:
-                frac = int(frac_str[:3]) / 1000.0
-            timestamp = max(0.0, minutes * 60.0 + seconds + frac - offset_seconds)
-            raw_entries.append((timestamp, lyric))
+            timestamp = _parse_mmss_match(match, offset_seconds=offset_seconds)
+            # 若一行含多时间戳（副歌复用），不强行套用单一 inline 绝对结束时间
+            raw_entries.append((timestamp, lyric, None if multi else exact_end, () if multi else words))
 
     if not raw_entries:
         raise DocumentError("LRC 文件中未找到可演唱的歌词行")
 
     raw_entries.sort(key=lambda item: item[0])
     utterances: list[Utterance] = []
-    for idx, (ts, lyric) in enumerate(raw_entries[:MAX_UTTERANCES]):
+    for idx, (ts, lyric, exact_end, words) in enumerate(raw_entries[:MAX_UTTERANCES]):
         next_ts = raw_entries[idx + 1][0] if idx + 1 < len(raw_entries) else None
-        end_ts = next_ts if (next_ts is not None and next_ts > ts) else None
+        if exact_end is not None and exact_end > ts:
+            end_ts = min(exact_end, next_ts) if (next_ts is not None and next_ts > ts) else exact_end
+            has_exact = True
+        else:
+            end_ts = next_ts if (next_ts is not None and next_ts > ts) else None
+            has_exact = False
         utterances.append(
             Utterance(
                 index=idx,
@@ -158,6 +271,8 @@ def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
                 normalized=normalize_text(lyric),
                 start_time=round(ts, 3),
                 end_time=round(end_ts, 3) if end_ts is not None else None,
+                has_exact_end=has_exact,
+                word_timings=words,
             )
         )
     return utterances, metadata
@@ -272,6 +387,9 @@ class TimedDocument:
         if is_lrc_content(text):
             self.utterances, self.metadata = parse_lrc(text)
             self.is_timed = True
+        elif is_srt_or_vtt_content(text):
+            self.utterances, self.metadata = parse_srt_or_vtt(text)
+            self.is_timed = True
         else:
             self.utterances = segment_plain_text(text, mode=mode)
             self.is_timed = False
@@ -346,7 +464,7 @@ class TimedDocument:
         return chosen
 
     def interval_to_next(self, index: int | None = None) -> float | None:
-        """返回指定句到下一句的 LRC 时间间隔（秒）；无时间戳或末句返回 None。"""
+        """返回指定句到下一句的开始时间间隔（秒）；无时间戳或末句返回 None。"""
         idx = self.index if index is None else index
         if not self.is_timed or idx < 0 or idx + 1 >= len(self.utterances):
             return None
@@ -355,3 +473,25 @@ class TimedDocument:
         if cur_t is None or nxt_t is None:
             return None
         return max(0.0, nxt_t - cur_t)
+
+    def gap_before(self, index: int | None = None) -> float | None:
+        """返回进入指定句之前的真实停顿/间奏空隙（秒）。
+
+        若前一句带有增强 LRC / SRT / VTT 的真实 `end_time`（`has_exact_end=True`），
+        则精确计算 `cur.start_time - prev.end_time`（彻底区分“长拖音唱句”与“真正的间奏”）；
+        否则回退为普通 LRC 的 `cur.start_time - prev.start_time`。
+        """
+        idx = self.index if index is None else index
+        if not self.is_timed or idx < 0 or idx >= len(self.utterances):
+            return None
+        cur = self.utterances[idx]
+        if cur.start_time is None:
+            return None
+        if idx == 0:
+            return max(0.0, cur.start_time)
+        prev = self.utterances[idx - 1]
+        if prev.has_exact_end and prev.end_time is not None:
+            return max(0.0, cur.start_time - prev.end_time)
+        if prev.start_time is None:
+            return None
+        return max(0.0, cur.start_time - prev.start_time)

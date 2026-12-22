@@ -308,7 +308,7 @@ class PrompterController:
                     gui.mainFrame,
                     "打开 TXT 文稿或 LRC 歌词",
                     defaultDir=settings.get("documentDirectory") or settings.get("lyricsDirectory") or "",
-                    wildcard="文稿与歌词 (*.lrc;*.txt)|*.lrc;*.txt|LRC 歌词 (*.lrc)|*.lrc|TXT 文稿 (*.txt)|*.txt",
+                    wildcard="文稿、歌词与字幕 (*.lrc;*.srt;*.vtt;*.txt)|*.lrc;*.srt;*.vtt;*.txt|LRC 歌词 (*.lrc)|*.lrc|SRT / VTT 字幕 (*.srt;*.vtt)|*.srt;*.vtt|TXT 文稿 (*.txt)|*.txt",
                     style=wx.FD_OPEN | wx.FD_FILE_MUST_EXIST,
                 ) as dlg:
                     if dlg.ShowModal() == wx.ID_OK:
@@ -1037,12 +1037,13 @@ class PrompterController:
 
         if kind == "alignComplete":
             saved_path = ""
-            if event.get("ok") and event.get("lrcText"):
+            lrc_to_save = str(event.get("enhancedLrcText") or event.get("lrcText") or "")
+            if event.get("ok") and lrc_to_save:
                 try:
                     saved = self.lyrics_library.save_song(
                         str(event.get("title") or "未命名歌曲"),
                         str(event.get("artist") or ""),
-                        str(event.get("lrcText")),
+                        lrc_to_save,
                         source="aligner",
                     )
                     saved_path = str(saved)
@@ -1191,7 +1192,7 @@ class PrompterController:
         pros = self._prosody(lang)
         voice_id = self.voice.describe(lang)
         est = self.duration_estimator.estimate_seconds(utt.text, voice_id, pros["rate"])
-        gap = self.document.interval_to_next(index - 1) if index > 0 else None
+        gap = self.document.gap_before(index) if index > 0 else None
         text, _short = format_prompt_text(
             utt,
             length_mode=settings.get("promptLength"),

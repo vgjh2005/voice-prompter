@@ -1033,11 +1033,14 @@ class SidecarServer:
                         title=title,
                         artist=artist,
                         lrcText=res["lrcText"],
+                        enhancedLrcText=res["enhancedLrcText"],
+                        srtText=res["srtText"],
+                        vttText=res["vttText"],
                         lineCount=res["lineCount"],
                         duration=res["duration"],
                         language=res["language"],
                         device=res["device"],
-                        message=f"离线 LRC 自动打轴完成（共 {res['lineCount']} 句，时长 {res['duration']:.1f} 秒）",
+                        message=f"离线打轴完成（共 {res['lineCount']} 句，时长 {res['duration']:.1f} 秒，可导出增强 LRC / 标准 LRC / SRT / VTT）",
                     )
                 except InterruptedError:
                     self.writer.send("alignComplete", request_id=req_id, ok=False, cancelled=True, message="已取消离线 LRC 打轴任务")

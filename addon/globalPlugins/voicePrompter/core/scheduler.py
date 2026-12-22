@@ -209,8 +209,10 @@ class LookaheadScheduler:
         # 将歌曲时间差折算为真实墙钟秒数（弹唱慢唱时倍率 < 1，真实等待时间更长）
         real_seconds_until = time_until / max(0.5, self.tempo.ratio)
 
-        prev_start = document.utterances[target.index - 1].start_time if target.index > 0 else 0.0
-        gap = target.start_time - (prev_start or 0.0)
+        gap = document.gap_before(target.index)
+        if gap is None:
+            prev_start = document.utterances[target.index - 1].start_time if target.index > 0 else 0.0
+            gap = max(0.0, target.start_time - (prev_start or 0.0))
         is_intro_or_interlude = (target.index == 0 and target.start_time >= 3.0) or (gap >= interlude_threshold)
 
         # 弹唱模式下，只有在前奏/长间奏期间由虚拟时钟主动提前报词；正常连唱仍由 ASR 精确跟唱触发，
