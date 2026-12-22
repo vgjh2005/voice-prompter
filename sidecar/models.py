@@ -44,14 +44,20 @@ def probe_gpu() -> dict:
 
 
 def runtime_available(runtime: str) -> bool:
-    """使用 importlib.util.find_spec 毫秒级检测依赖，绝不在检查阶段触发 20 秒的 torch/transformers 冷导入。"""
+    """使用 importlib.util.find_spec 毫秒级独立校验每组模型的全部必需依赖（含公共音频基础层）。"""
     import importlib.util
+
+    def has_all(*mods: str) -> bool:
+        return all(importlib.util.find_spec(m) is not None for m in mods)
+
+    if not has_all("numpy", "sounddevice", "soxr"):
+        return False
     if runtime in {"sensevoice", "firered"}:
-        return importlib.util.find_spec("sherpa_onnx") is not None
+        return has_all("sherpa_onnx")
     if runtime == "qwen":
-        return importlib.util.find_spec("torch") is not None and importlib.util.find_spec("qwen_asr") is not None
+        return has_all("torch", "qwen_asr", "transformers", "accelerate", "librosa", "soundfile", "nagisa")
     if runtime == "whisper":
-        return importlib.util.find_spec("faster_whisper") is not None and importlib.util.find_spec("ctranslate2") is not None
+        return has_all("faster_whisper", "ctranslate2")
     return False
 
 

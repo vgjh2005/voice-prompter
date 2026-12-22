@@ -308,26 +308,36 @@ class RecognitionCenterDialog(wx.Dialog):
             self.plan_label.SetLabel("智能部署计划：尚未勾选任何模型（请在上方列表按空格勾选所需档位）。")
             return
 
-        needs_qwen = any(TIER_META[t][1] == "qwen" for t in selected)
+        needs_sherpa = any(TIER_META[t][1] in {"sensevoice", "firered"} for t in selected)
         needs_whisper = any(TIER_META[t][1] == "whisper" for t in selected)
-        needs_core_only = any(TIER_META[t][1] in {"sensevoice", "firered"} for t in selected)
+        needs_qwen = any(TIER_META[t][1] == "qwen" for t in selected)
+
+        base_ok = bool(
+            self._runtime.get("baseReady") or self._runtime.get("sherpaReady")
+            or self._runtime.get("coreReady") or self._runtime.get("whisperReady")
+            or self._runtime.get("qwenReady") or self._runtime.get("fullReady")
+        )
+        sherpa_ok = bool(self._runtime.get("sherpaReady") if "sherpaReady" in self._runtime else self._runtime.get("coreReady"))
+        whisper_ok = bool(self._runtime.get("whisperReady"))
+        qwen_ok = bool(self._runtime.get("qwenReady") if "qwenReady" in self._runtime else self._runtime.get("fullReady"))
 
         steps: list[str] = []
         est_rt_bytes = 0
         if self._runtime.get("uninitialized"):
             steps.append("从零下载独立 Python 3.13.5 + pip（约 12 MB）")
             est_rt_bytes += int(15 * (1024 ** 2))
-        if needs_qwen:
-            if not self._runtime.get("fullReady"):
-                steps.append("8 线程安装完整 CUDA 运行库")
-                est_rt_bytes += int(3.0 * (1024 ** 3))
-        elif needs_core_only or needs_whisper:
-            if not self._runtime.get("coreReady"):
-                steps.append("安装轻量核心运行库（免装 CUDA Torch）")
-                est_rt_bytes += int(0.15 * (1024 ** 3))
-        if needs_whisper and not self._runtime.get("whisperReady"):
+        if not base_ok:
+            steps.append("安装公共音频基础包（约 15 MB）")
+            est_rt_bytes += int(0.02 * (1024 ** 3))
+        if needs_sherpa and not sherpa_ok:
+            steps.append("安装 ONNX 引擎（sherpa-onnx，约 21 MB）")
+            est_rt_bytes += int(0.03 * (1024 ** 3))
+        if needs_whisper and not whisper_ok:
             steps.append("安装 Faster-Whisper 轻量引擎（约 80 MB）")
             est_rt_bytes += int(0.08 * (1024 ** 3))
+        if needs_qwen and not qwen_ok:
+            steps.append("8 线程安装 Qwen3-ASR 完整 CUDA 引擎")
+            est_rt_bytes += int(3.0 * (1024 ** 3))
 
         missing = [t for t in selected if not (self._models.get(t) or {}).get("valid")]
         total_model_bytes = sum(int((self._models.get(t) or {}).get("totalBytes") or 0) for t in missing)
@@ -507,8 +517,8 @@ class RecognitionCenterDialog(wx.Dialog):
         rec_set = set(self._recommended_tiers()) if self._runtime else set()
 
         rt_names = {
-            "sensevoice": "轻量核心依赖",
-            "firered": "轻量核心依赖",
+            "sensevoice": "共用轻量核心依赖(sherpa-onnx)",
+            "firered": "共用轻量核心依赖(sherpa-onnx)",
             "whisper": "Whisper 轻量引擎",
             "qwen": "完整 CUDA 依赖",
         }
@@ -547,11 +557,12 @@ class RecognitionCenterDialog(wx.Dialog):
             return
         self._runtime = dict(status or {})
         gpu = self._runtime.get("gpu") or {}
-        gpu_text = (
-            f"{gpu.get('name')}（{gpu.get('vramGiB')} GiB 显存，CUDA {gpu.get('cudaBuild') or ''}）"
-            if gpu.get("cudaAvailable")
-            else "未检测到可用 CUDA GPU（可使用 CPU 轻量档 / FireRedASR / Whisper）"
-        )
+        if gpu.get("cudaAvailable"):
+            gpu_text = f"{gpu.get('name')}（{gpu.get('vramGiB')} GiB 显存，CUDA {gpu.get('cudaBuild') or ''} 已启用）"
+        elif gpu.get("hardwareDetected"):
+            gpu_text = f"硬件已检测到 {gpu.get('name')}（{gpu.get('vramGiB')} GiB 显存）；PyTorch CUDA 运行库尚未安装（勾选平衡/高精度档时自动安装）"
+        else:
+            gpu_text = "未检测到可用 NVIDIA GPU（可使用 CPU 轻量档 / FireRedASR / Whisper）"
         cache_mb = (self._runtime.get("wheelCacheBytes") or 0) / (1024 * 1024)
         rec = self._runtime.get("recommendation") or {}
         if rec.get("reason"):
@@ -566,9 +577,10 @@ class RecognitionCenterDialog(wx.Dialog):
         else:
             lines = [
                 f"Python 解释器：{self._runtime.get('python', '')}（{self._runtime.get('pythonVersion', '')}，{self._runtime.get('pythonBits', 64)} 位）",
-                f"轻量核心依赖（SenseVoice / FireRedASR）：{'已就绪' if self._runtime.get('coreReady') else '未安装（勾选对应模型将自动安装）'}",
-                f"Whisper 轻量引擎（Faster-Whisper）：{'已就绪' if self._runtime.get('whisperReady') else '未安装（勾选 Whisper Turbo 将自动安装）'}",
-                f"完整 CUDA 依赖（Qwen3-ASR）：{'已就绪' if self._runtime.get('fullReady') else '未安装（勾选平衡/高精度档将自动 8 线程安装）'}",
+                f"公共音频基础包（numpy / sounddevice / soxr）：{'已就绪' if (self._runtime.get('baseReady') or self._runtime.get('coreReady')) else '未安装'}",
+                f"ONNX 识别引擎（SenseVoice / FireRedASR 共用）：{'已就绪' if (self._runtime.get('sherpaReady') or self._runtime.get('coreReady')) else '未安装（仅勾选对应模型时安装）'}",
+                f"Whisper 轻量引擎（Faster-Whisper）：{'已就绪' if self._runtime.get('whisperReady') else '未安装（仅勾选 Whisper Turbo 时安装）'}",
+                f"Qwen 完整 CUDA 引擎（Qwen3-ASR）：{'已就绪' if (self._runtime.get('qwenReady') or self._runtime.get('fullReady')) else '未安装（仅勾选平衡/高精度档时安装）'}",
                 f"GPU 加速状态：{gpu_text}",
                 f"运行环境盘可用空间：{self._runtime.get('diskFreeGiB', 0)} GiB；安装缓存占用：{cache_mb:.1f} MB",
                 "核心依赖包：" + "；".join(

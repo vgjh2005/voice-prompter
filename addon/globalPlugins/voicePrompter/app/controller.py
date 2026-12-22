@@ -1646,6 +1646,31 @@ class PrompterController:
             disk_free = round(shutil.disk_usage(probe_path).free / (1024 ** 3), 2)
         except Exception:
             disk_free = 0.0
+        hw_name = ""
+        hw_vram = 0.0
+        try:
+            creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            completed = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=3, creationflags=creationflags,
+            )
+            if completed.returncode == 0 and completed.stdout.strip():
+                parts = [p.strip() for p in completed.stdout.strip().splitlines()[0].split(",")]
+                if len(parts) >= 2:
+                    hw_name = parts[0]
+                    hw_vram = round(float(parts[1]) / 1024.0, 2)
+        except Exception:
+            pass
+        if hw_name and hw_vram >= 7.0:
+            rec_tiers = ["high"]
+            rec_note = f"检测到本机显卡 {hw_name}（{hw_vram:.1f} GiB），硬件推荐高精度档（Qwen3-ASR 1.7B）；"
+        elif hw_name and hw_vram >= 4.0:
+            rec_tiers = ["medium"]
+            rec_note = f"检测到本机显卡 {hw_name}（{hw_vram:.1f} GiB），硬件推荐平衡档（Qwen3-ASR 0.6B）；"
+        else:
+            rec_tiers = ["low"]
+            rec_note = "未检测到 4 GiB 以上独显，硬件推荐轻量档；"
         return {
             "python": "",
             "pythonVersion": "",
@@ -1657,13 +1682,16 @@ class PrompterController:
             "whisperReady": False,
             "fullReady": False,
             "cudaReady": False,
-            "gpu": {"installed": False, "version": "", "cudaBuild": "", "cudaAvailable": False, "name": "", "vramGiB": 0.0},
+            "gpu": {
+                "installed": False, "version": "", "cudaBuild": "", "cudaAvailable": False,
+                "hardwareDetected": bool(hw_name), "name": hw_name, "vramGiB": hw_vram,
+            },
             "diskFreeGiB": disk_free,
             "wheelCacheBytes": 0,
             "packages": {},
             "recommendation": {
-                "tiers": ["low"],
-                "reason": f"目标运行环境目录（{target}）尚未搭建独立 Python；点击“一键智能部署所选模型”将自动下载约 10.4 MB 官方独立 Python 3.13.5 从零构建（不借用本机任何其他 Python）。",
+                "tiers": rec_tiers,
+                "reason": f"{rec_note}目标运行环境目录（{target}）尚未初始化，点击“一键智能部署所选模型”将自动下载独立 Python 3.13.5 并从零搭建。",
                 "estimatedBytes": 0,
                 "diskFreeGiB": disk_free,
                 "enoughDisk": True,

@@ -802,7 +802,14 @@ class SidecarServer:
                         return
 
                     profiles = list(plan.get("runtimeProfiles") or ([plan["runtimeProfile"]] if plan.get("runtimeProfile") else []))
-                    prof_names = {"full": "完整 CUDA 依赖", "core": "轻量核心依赖", "whisper": "Faster-Whisper 轻量引擎"}
+                    prof_names = {
+                        "base": "公共音频基础包（numpy/sounddevice/soxr）",
+                        "sherpa": "ONNX 引擎（SenseVoice / FireRedASR）",
+                        "whisper": "Faster-Whisper 轻量引擎",
+                        "qwen": "Qwen3-ASR 完整 CUDA 引擎",
+                        "core": "轻量核心依赖",
+                        "full": "完整 CUDA 依赖",
+                    }
                     for p_idx, prof in enumerate(profiles, 1):
                         if self._deploy_cancel.is_set():
                             raise InterruptedError("智能部署已取消")

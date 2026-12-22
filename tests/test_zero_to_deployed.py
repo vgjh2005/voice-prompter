@@ -574,30 +574,43 @@ def test_deployed_cuda_runtime_and_models_e2e():
 
 
 def test_smart_deploy_planner_and_multi_select():
-    """阶段 6：单页多选智能部署规划 + Sidecar smartDeploy 全链路（本地环回，0 代理流量）。"""
-    empty_rt = {"coreReady": False, "fullReady": False}
-    core_rt = {"coreReady": True, "fullReady": False}
-    full_rt = {"coreReady": True, "fullReady": True}
+    """阶段 6：单页多选正交最小依赖规划 + Sidecar smartDeploy 全链路（本地环回，0 代理流量）。"""
+    empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": False, "fullReady": False}
+    sherpa_rt = {"baseReady": True, "sherpaReady": True, "coreReady": True, "whisperReady": False, "qwenReady": False, "fullReady": False}
+    qwen_rt = {"baseReady": True, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": True, "fullReady": True}
+    all_rt = {"baseReady": True, "sherpaReady": True, "coreReady": True, "whisperReady": True, "qwenReady": True, "fullReady": True}
     models_none = {
         "low": {"valid": False, "totalBytes": 230 * 1024 * 1024},
+        "firered": {"valid": False, "totalBytes": 1620 * 1024 * 1024},
+        "whisper": {"valid": False, "totalBytes": 1510 * 1024 * 1024},
         "medium": {"valid": False, "totalBytes": 1800 * 1024 * 1024},
         "high": {"valid": False, "totalBytes": 4400 * 1024 * 1024},
     }
     models_low_only = {**models_none, "low": {"valid": True, "totalBytes": 230 * 1024 * 1024}}
     models_all = {k: {"valid": True, "totalBytes": v["totalBytes"]} for k, v in models_none.items()}
 
-    # 仅选轻量档 -> 仅装 core，绝不拉 2.5GB CUDA Torch
-    p1 = rt_mod.plan_smart_deployment(["low"], empty_rt, models_none)
-    assert p1["runtimeProfile"] == "core" and p1["missingModels"] == ["low"] and not p1["nothingToDo"]
-
-    # 多选 low + medium + high（core 与 low 已存在）-> 自动升 full 并只下缺失的 medium/high
-    p2 = rt_mod.plan_smart_deployment(["high", "low", "medium"], core_rt, models_low_only)
-    assert p2["runtimeProfile"] == "full" and p2["missingModels"] == ["medium", "high"]
-    assert p2["alreadyReadyModels"] == ["low"]
+    # 逐组独立最小依赖矩阵核验：
+    assert rt_mod.plan_smart_deployment(["low"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa"]
+    assert rt_mod.plan_smart_deployment(["firered"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa"]
+    assert rt_mod.plan_smart_deployment(["whisper"], empty_rt, models_none)["runtimeProfiles"] == ["base", "whisper"]
+    assert rt_mod.plan_smart_deployment(["medium"], empty_rt, models_none)["runtimeProfiles"] == ["base", "qwen"]
+    assert rt_mod.plan_smart_deployment(["high"], empty_rt, models_none)["runtimeProfiles"] == ["base", "qwen"]
+    assert rt_mod.plan_smart_deployment(["medium", "whisper"], empty_rt, models_none)["runtimeProfiles"] == ["base", "whisper", "qwen"]
+    # 增量补齐校验：已有 base+sherpa 时只补缺失组，绝不重复装 base
+    p2 = rt_mod.plan_smart_deployment(["high", "low", "medium"], sherpa_rt, models_low_only)
+    assert p2["runtimeProfiles"] == ["qwen"] and p2["missingModels"] == ["medium", "high"] and p2["alreadyReadyModels"] == ["low"]
+    assert rt_mod.plan_smart_deployment(["whisper"], sherpa_rt, models_low_only)["runtimeProfiles"] == ["whisper"]
+    assert rt_mod.plan_smart_deployment(["low"], qwen_rt, models_none)["runtimeProfiles"] == ["sherpa"]
+    # 校验每个 requirement_pins 集合严格无污染
+    assert set(rt_mod.requirement_pins("base").keys()) == {"numpy", "sounddevice", "soxr"}
+    assert set(rt_mod.requirement_pins("sherpa").keys()) == {"sherpa-onnx", "sherpa-onnx-core"}
+    assert set(rt_mod.requirement_pins("whisper").keys()) == {"faster-whisper", "ctranslate2"}
+    assert "sherpa-onnx" not in rt_mod.requirement_pins("qwen") and "faster-whisper" not in rt_mod.requirement_pins("qwen")
+    assert "sherpa-onnx" not in rt_mod.requirement_pins("full") and "faster-whisper" not in rt_mod.requirement_pins("full")
 
     # 全已就绪 -> 0 动作跳过
-    p3 = rt_mod.plan_smart_deployment(["low", "medium"], full_rt, models_all)
-    assert p3["nothingToDo"] is True and p3["runtimeProfile"] is None and p3["missingModels"] == []
+    p3 = rt_mod.plan_smart_deployment(["low", "medium"], all_rt, models_all)
+    assert p3["nothingToDo"] is True and p3["runtimeProfiles"] == [] and p3["missingModels"] == []
 
     # 真实驱动 SidecarServer.handle({"type": "smartDeploy"}) 多选 2 个模型（本地 127.0.0.1 + mock install_profile）
     import sidecar.main as main_mod
@@ -631,7 +644,7 @@ def test_smart_deploy_planner_and_multi_select():
             },
         }
         installed_profiles: list[str] = []
-        rt_state = {"coreReady": False, "fullReady": False, "cudaReady": False, "gpu": {}, "packages": {}}
+        rt_state = {"baseReady": False, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": False, "fullReady": False, "cudaReady": False, "gpu": {}, "packages": {}}
 
         class CaptureWriter:
             def __init__(self):
@@ -650,8 +663,13 @@ def test_smart_deploy_planner_and_multi_select():
 
             def fake_install(profile, on_status=None, cancel_event=None, mirror="cn_direct"):
                 installed_profiles.append(profile)
-                rt_state["coreReady"] = True
-                if profile == "full":
+                if profile in {"base", "core", "full"}:
+                    rt_state["baseReady"] = True
+                if profile in {"sherpa", "core"}:
+                    rt_state["sherpaReady"] = True
+                    rt_state["coreReady"] = True
+                if profile in {"qwen", "full"}:
+                    rt_state["qwenReady"] = True
                     rt_state["fullReady"] = True
                 if profile == "whisper":
                     rt_state["whisperReady"] = True
@@ -668,7 +686,7 @@ def test_smart_deploy_planner_and_multi_select():
                 assert writer.done.wait(timeout=15.0), "smartDeploy 未在超时内完成"
                 comp = next(p for et, p in writer.events if et == "deployComplete")
                 assert comp["ok"] is True and not comp.get("skipped")
-                assert installed_profiles == ["full"], f"多选含 medium 应只装一次 full：{installed_profiles}"
+                assert installed_profiles == ["base", "sherpa", "qwen"], f"多选 low+medium 应精确安装 base+sherpa+qwen（绝不装 whisper）：{installed_profiles}"
                 assert comp["models"]["low"]["valid"] is True and comp["models"]["medium"]["valid"] is True
 
                 # 第二次重复点击 -> 0 安装、0 下载秒跳过！
@@ -724,14 +742,14 @@ def test_five_recommendations_e2e():
         for fname, meta in manifest[t]["files"].items():
             assert int(meta["size"]) > 0 and len(str(meta["sha256"])) == 64, f"{t}/{fname} 清单不完整"
 
-    empty_rt = {"coreReady": False, "whisperReady": False, "fullReady": False, "diskFreeGiB": 50.0}
+    empty_rt = {"baseReady": False, "sherpaReady": False, "coreReady": False, "whisperReady": False, "qwenReady": False, "fullReady": False, "diskFreeGiB": 50.0}
     m_none = {t: {"valid": False, "totalBytes": 100 * 1024 * 1024} for t in ("low", "firered", "whisper", "medium", "high")}
     p_fire = rt_mod.plan_smart_deployment(["firered"], empty_rt, m_none)
-    assert p_fire["runtimeProfiles"] == ["core"], f"FireRed 仅需 core：{p_fire}"
+    assert p_fire["runtimeProfiles"] == ["base", "sherpa"], f"FireRed 仅需 base+sherpa：{p_fire}"
     p_whisp = rt_mod.plan_smart_deployment(["whisper"], empty_rt, m_none)
-    assert p_whisp["runtimeProfiles"] == ["core", "whisper"], f"Whisper 仅需 core+whisper：{p_whisp}"
+    assert p_whisp["runtimeProfiles"] == ["base", "whisper"], f"Whisper 仅需 base+whisper（绝不装 sherpa）：{p_whisp}"
     p_combo = rt_mod.plan_smart_deployment(["medium", "whisper"], empty_rt, m_none)
-    assert p_combo["runtimeProfiles"] == ["full", "whisper"], f"平衡+Whisper 需要 full+whisper：{p_combo}"
+    assert p_combo["runtimeProfiles"] == ["base", "whisper", "qwen"], f"平衡+Whisper 需要 base+whisper+qwen（绝不装 sherpa）：{p_combo}"
 
     # 3) 空间释放（wheel-cache 清理 + 删除指定模型，不误删其他档位）
     tmp = Path(tempfile.mkdtemp(prefix="vp2-space-test-"))
@@ -775,12 +793,14 @@ def test_five_recommendations_e2e():
     assert ann.on_model_progress("firered", 40) is None
     assert ann.on_model_progress("firered", 78) == "FireRedASR 模型下载已完成 75%"
 
-    # 5) 基于本机硬件的自动勾选推荐
+    # 5) 基于本机硬件的自动勾选推荐（含无 PyTorch 仅由 nvidia-smi 检测到硬件显卡的场景）
     rec_8g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "GTX 1070", "vramGiB": 8.0}, "diskFreeGiB": 100.0})
     assert rec_8g["tiers"] == ["high"] and rec_8g["enoughDisk"] is True
+    rec_8g_notorch = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "hardwareDetected": True, "name": "GTX 1070", "vramGiB": 8.0}, "diskFreeGiB": 100.0})
+    assert rec_8g_notorch["tiers"] == ["high"]
     rec_4g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "RTX 3050", "vramGiB": 4.0}, "diskFreeGiB": 100.0})
     assert rec_4g["tiers"] == ["medium"]
-    rec_cpu = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "vramGiB": 0.0}, "diskFreeGiB": 100.0})
+    rec_cpu = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "hardwareDetected": False, "vramGiB": 0.0}, "diskFreeGiB": 100.0})
     assert rec_cpu["tiers"] == ["low"]
 
 

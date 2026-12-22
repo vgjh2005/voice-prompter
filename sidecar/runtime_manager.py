@@ -28,9 +28,12 @@ from typing import Callable
 from .config import DEFAULT_DATA_ROOT
 from .parallel_download import USER_AGENT, download_parallel
 
-CORE_PACKAGES = ("numpy", "sounddevice", "soxr", "sherpa-onnx", "sherpa-onnx-core")
+BASE_PACKAGES = ("numpy", "sounddevice", "soxr")
+SHERPA_PACKAGES = ("sherpa-onnx", "sherpa-onnx-core")
+CORE_PACKAGES = (*BASE_PACKAGES, *SHERPA_PACKAGES)
 WHISPER_PACKAGES = ("faster-whisper", "ctranslate2")
 FULL_EXTRA_PACKAGES = ("torch", "transformers", "accelerate", "qwen-asr", "librosa", "soundfile", "nagisa")
+QWEN_PACKAGES = FULL_EXTRA_PACKAGES
 
 CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu126"
 CN_CUDA_INDEXES = (
@@ -68,12 +71,19 @@ def _resource_root() -> Path:
 
 def requirement_pins(profile: str = "full") -> dict[str, str]:
     root = _resource_root()
-    if profile == "whisper":
+    if profile == "base":
+        files = [root / "requirements-base.txt"]
+    elif profile == "sherpa":
+        files = [root / "requirements-sherpa.txt"]
+    elif profile == "whisper":
         files = [root / "requirements-whisper.txt"]
+    elif profile == "qwen":
+        files = [root / "requirements-qwen.txt"]
     elif profile == "core":
-        files = [root / "requirements-core.txt"]
+        files = [root / "requirements-base.txt", root / "requirements-sherpa.txt"]
     else:
-        files = [root / "requirements-core.txt", root / "requirements-qwen.txt"]
+        # full = 基础音频层 + Qwen 组（绝不混入未选中的 sherpa-onnx 或 faster-whisper！）
+        files = [root / "requirements-base.txt", root / "requirements-qwen.txt"]
     pins: dict[str, str] = {}
     for req_file in files:
         if not req_file.is_file():
@@ -135,16 +145,55 @@ def _torch_distribution_installed() -> bool:
         return False
 
 
+def _probe_nvidia_smi() -> tuple[str, float]:
+    """零依赖探测本机 NVIDIA 显卡型号与显存（GiB），即使未安装 PyTorch 也能准确给出硬件推荐。"""
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=4, creationflags=creationflags,
+        )
+        if completed.returncode != 0 or not completed.stdout.strip():
+            return "", 0.0
+        first = completed.stdout.strip().splitlines()[0]
+        parts = [p.strip() for p in first.split(",")]
+        if len(parts) >= 2:
+            name = parts[0]
+            mem_mib = float(parts[1])
+            return name, round(mem_mib / 1024.0, 2)
+    except Exception:
+        pass
+    return "", 0.0
+
+
 def _probe_gpu_safe() -> dict:
+    hw_name, hw_vram = _probe_nvidia_smi()
     if importlib.util.find_spec("torch") is None:
-        return {"installed": False, "version": "", "cudaBuild": "", "cudaAvailable": False, "name": "", "vramGiB": 0.0}
+        return {
+            "installed": False,
+            "version": "",
+            "cudaBuild": "",
+            "cudaAvailable": False,
+            "hardwareDetected": bool(hw_name),
+            "name": hw_name,
+            "vramGiB": hw_vram,
+        }
     cuda_build = _torch_cuda_build_installed()
     try:
         ver = importlib.metadata.version("torch")
     except Exception:
         ver = ""
     if not cuda_build:
-        return {"installed": True, "version": ver, "cudaBuild": "", "cudaAvailable": False, "name": "", "vramGiB": 0.0}
+        return {
+            "installed": True,
+            "version": ver,
+            "cudaBuild": "",
+            "cudaAvailable": False,
+            "hardwareDetected": bool(hw_name),
+            "name": hw_name,
+            "vramGiB": hw_vram,
+        }
     try:
         try:
             import numpy  # noqa: F401  # 防止 Windows 上 torch._C 嵌套导入 numpy._core._multiarray_umath 死锁
@@ -159,12 +208,21 @@ def _probe_gpu_safe() -> dict:
                 "version": str(torch.__version__),
                 "cudaBuild": str(torch.version.cuda or cuda_build),
                 "cudaAvailable": True,
+                "hardwareDetected": True,
                 "name": str(props.name),
                 "vramGiB": round(props.total_memory / (1024 ** 3), 2),
             }
     except Exception:
         pass
-    return {"installed": True, "version": ver, "cudaBuild": cuda_build, "cudaAvailable": False, "name": "", "vramGiB": 0.0}
+    return {
+        "installed": True,
+        "version": ver,
+        "cudaBuild": cuda_build,
+        "cudaAvailable": False,
+        "hardwareDetected": bool(hw_name),
+        "name": hw_name,
+        "vramGiB": hw_vram,
+    }
 
 
 def cache_usage_bytes(cache_dir: Path = DEFAULT_WHEEL_CACHE) -> int:
@@ -201,22 +259,23 @@ def clear_wheel_cache(cache_dir: Path = DEFAULT_WHEEL_CACHE) -> dict:
 
 
 def recommend_tiers_for_hardware(rt_status: dict | None, models_info: dict | None = None) -> dict:
-    """根据本机 GPU 显存与磁盘空间自动推荐勾选的模型档位。"""
+    """根据本机 GPU 显存（支持无 PyTorch 时由 nvidia-smi 探测）与磁盘空间自动推荐勾选的模型档位。"""
     rt = rt_status or {}
     gpu = rt.get("gpu") or {}
     vram = float(gpu.get("vramGiB") or 0.0)
-    cuda_ok = bool(gpu.get("cudaAvailable"))
+    cuda_ok = bool(gpu.get("cudaAvailable")) or bool(gpu.get("hardwareDetected"))
     disk_free = float(rt.get("diskFreeGiB") or 0.0)
+    rt_note = "" if gpu.get("cudaAvailable") else "（部署时将自动安装完整 CUDA 运行库）"
 
     if cuda_ok and vram >= 7.0:
         tiers = ["high"]
-        reason = f"检测到 {gpu.get('name') or 'CUDA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选高精度档（Qwen3-ASR 1.7B），中粤唱歌准确率最高。"
+        reason = f"检测到 {gpu.get('name') or 'NVIDIA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选高精度档（Qwen3-ASR 1.7B）{rt_note}。"
     elif cuda_ok and vram >= 4.0:
         tiers = ["medium"]
-        reason = f"检测到 {gpu.get('name') or 'CUDA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选平衡档（Qwen3-ASR 0.6B），兼顾速度与唱歌精度。"
+        reason = f"检测到 {gpu.get('name') or 'NVIDIA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选平衡档（Qwen3-ASR 0.6B）{rt_note}。"
     else:
         tiers = ["low"]
-        reason = "未检测到 4 GiB 以上 CUDA 独显，硬件推荐勾选轻量档（SenseVoiceSmall Q8，纯 CPU 流畅且免装 CUDA 运行库）；追求中文唱歌更高精度可加选 FireRedASR。"
+        reason = "未检测到 4 GiB 以上 NVIDIA 独显，硬件推荐勾选轻量档（SenseVoiceSmall Q8，纯 CPU 流畅且免装 CUDA 运行库）；追求中文唱歌更高精度可加选 FireRedASR。"
 
     models = models_info or {}
     est_bytes = sum(int((models.get(t) or {}).get("totalBytes") or 0) for t in tiers if not (models.get(t) or {}).get("valid"))
@@ -237,22 +296,31 @@ def recommend_tiers_for_hardware(rt_status: dict | None, models_info: dict | Non
 
 
 def runtime_status(wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE) -> dict:
-    pins = {**requirement_pins("full"), **requirement_pins("whisper")}
-    all_pkgs = (*CORE_PACKAGES, *WHISPER_PACKAGES, *FULL_EXTRA_PACKAGES)
+    pins = {
+        **requirement_pins("base"),
+        **requirement_pins("sherpa"),
+        **requirement_pins("whisper"),
+        **requirement_pins("qwen"),
+    }
+    all_pkgs = (*BASE_PACKAGES, *SHERPA_PACKAGES, *WHISPER_PACKAGES, *QWEN_PACKAGES)
     pkgs = {name: _pkg_info(name, pins.get(name, "")) for name in all_pkgs}
     gpu = _probe_gpu_safe()
-    core_ready = all(pkgs[name]["verified"] for name in CORE_PACKAGES)
-    whisper_ready = core_ready and all(pkgs[name]["verified"] for name in WHISPER_PACKAGES)
-    full_ready = core_ready and all(pkgs[name]["verified"] for name in FULL_EXTRA_PACKAGES)
+    base_ready = all(pkgs[name]["verified"] for name in BASE_PACKAGES)
+    sherpa_ready = base_ready and all(pkgs[name]["verified"] for name in SHERPA_PACKAGES)
+    whisper_ready = base_ready and all(pkgs[name]["verified"] for name in WHISPER_PACKAGES)
+    qwen_ready = base_ready and all(pkgs[name]["verified"] for name in QWEN_PACKAGES)
     disk = shutil.disk_usage(Path(sys.prefix))
     base = {
         "python": sys.executable,
         "pythonVersion": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "pythonBits": struct.calcsize("P") * 8,
-        "coreReady": core_ready,
+        "baseReady": base_ready,
+        "sherpaReady": sherpa_ready,
+        "coreReady": sherpa_ready,
         "whisperReady": whisper_ready,
-        "fullReady": full_ready,
-        "cudaReady": bool(full_ready and gpu["cudaAvailable"]),
+        "qwenReady": qwen_ready,
+        "fullReady": qwen_ready,
+        "cudaReady": bool(qwen_ready and gpu["cudaAvailable"]),
         "gpu": gpu,
         "diskFreeGiB": round(disk.free / (1024 ** 3), 2),
         "wheelCacheBytes": cache_usage_bytes(wheel_cache_dir),
@@ -503,8 +571,22 @@ def install_profile(
     wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE,
     cuda_index_url: str | None = None,
 ) -> dict:
-    """安装 core / whisper / full（含国内免代理直连 + 8 线程 CUDA PyTorch 缓存与安全安装顺序）。"""
+    """按严格最小单元安装依赖：base / sherpa / whisper / qwen（兼容 core / full 别名）。"""
     root = _resource_root()
+    if profile == "base":
+        _pip_install(
+            ["--prefer-binary", "-r", str(root / "requirements-base.txt")],
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="公共音频基础依赖（numpy / sounddevice / soxr）",
+        )
+        return _fresh_status()
+
+    if profile == "sherpa":
+        _pip_install(
+            ["--prefer-binary", "-r", str(root / "requirements-sherpa.txt")],
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="ONNX 识别引擎（SenseVoice / FireRedASR）",
+        )
+        return _fresh_status()
+
     if profile == "core":
         _pip_install(
             ["--prefer-binary", "-r", str(root / "requirements-core.txt")],
@@ -519,10 +601,11 @@ def install_profile(
         )
         return _fresh_status()
 
-    if profile != "full":
+    if profile not in {"qwen", "full"}:
         raise ValueError(f"不支持的依赖档位：{profile}")
 
-    pins = requirement_pins("full")
+    # qwen 仅装 Qwen 组本身（假设 base 已安装）；full 装 base + qwen（绝不混入未选中的 sherpa-onnx）
+    pins = requirement_pins("qwen" if profile == "qwen" else "full")
     torch_ver = pins.get("torch", "2.9.1")
     qwen_ver = pins.get("qwen-asr", "0.0.6")
 
@@ -531,10 +614,10 @@ def install_profile(
     if free_gib < 4.5:
         raise RuntimeError(f"当前 Python 所在盘可用空间不足（仅剩 {free_gib:.1f} GiB，完整 CUDA 依赖至少需要 4.5 GiB）")
 
-    # 2. 先单独安装 qwen-asr（--no-deps），避免它顺带拉取 CPU 版 torch
+    # 2. 先单独安装 qwen-asr（--no-deps），避免它顺带拉取 gradio/flask 或 CPU 版 torch
     _pip_install(
         ["--no-deps", f"qwen-asr=={qwen_ver}"],
-        on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+        on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="qwen-asr 核心接口",
     )
 
     # 3. 如果尚未安装 CUDA 版 torch，先用 8 线程分片续传下载 CUDA wheel 再离线安装（并补齐 torch 小依赖）
@@ -548,18 +631,18 @@ def install_profile(
         if _torch_distribution_installed():
             _pip_install(
                 ["--force-reinstall", "--no-deps", str(local_wheel)],
-                on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+                on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="CUDA PyTorch 覆盖修复",
             )
         _pip_install(
             ["--prefer-binary", "--extra-index-url", extra_idx, str(local_wheel)],
-            on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="CUDA PyTorch 及其基础依赖",
         )
 
-    # 4. 安装其余所有核心 + Qwen 固定依赖（排除 torch 与 qwen-asr，防止覆盖 CUDA torch）
+    # 4. 安装该组其余固定依赖（排除 torch 与 qwen-asr，防止覆盖 CUDA torch，且绝不混入 sherpa/whisper）
     remaining = [f"{name}=={ver}" for name, ver in pins.items() if name not in {"torch", "qwen-asr"}]
     _pip_install(
         ["--prefer-binary", "--extra-index-url", extra_idx, *remaining],
-        on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+        on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="Qwen3-ASR 其余核心依赖",
     )
 
     # 5. 独立子进程复核：若 CUDA torch 被间接降级成 CPU 版，用本地缓存 wheel 强制修复一次
@@ -569,7 +652,7 @@ def install_profile(
             on_status("检测到 CUDA PyTorch 被覆盖，正在使用本地缓存 wheel 强制修复…")
         _pip_install(
             ["--force-reinstall", "--no-deps", str(local_wheel)],
-            on_status=on_status, cancel_event=cancel_event, mirror=mirror,
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, stage_label="CUDA PyTorch 本地修复",
         )
         status = _fresh_status()
     return status
@@ -580,7 +663,7 @@ def plan_smart_deployment(
     rt_status: dict | None,
     models_info: dict | None,
 ) -> dict:
-    """根据用户多选的模型档位，自动推算所需的最小运行库档位集合、缺失模型与磁盘空间估算。"""
+    """根据用户多选的模型档位，按 4 个正交单元（base / sherpa / whisper / qwen）严格计算最小依赖并集。"""
     wanted = {str(t).strip().lower() for t in (tiers or [])}
     selected = [t for t in TIER_ORDER if t in wanted]
     rt = rt_status or {}
@@ -601,23 +684,29 @@ def plan_smart_deployment(
             "summary": "请先至少勾选一个需要使用的识别模型。",
         }
 
-    needs_qwen = any(TIER_RUNTIME_KIND[t] == "qwen" for t in selected)
+    needs_sherpa = any(TIER_RUNTIME_KIND[t] in {"sensevoice", "firered"} for t in selected)
     needs_whisper = any(TIER_RUNTIME_KIND[t] == "whisper" for t in selected)
-    needs_core_only = any(TIER_RUNTIME_KIND[t] in {"sensevoice", "firered"} for t in selected)
+    needs_qwen = any(TIER_RUNTIME_KIND[t] == "qwen" for t in selected)
+
+    base_ok = bool(rt.get("baseReady") or rt.get("sherpaReady") or rt.get("coreReady") or rt.get("whisperReady") or rt.get("qwenReady") or rt.get("fullReady"))
+    sherpa_ok = bool(rt.get("sherpaReady") if "sherpaReady" in rt else rt.get("coreReady"))
+    whisper_ok = bool(rt.get("whisperReady"))
+    qwen_ok = bool(rt.get("qwenReady") if "qwenReady" in rt else rt.get("fullReady"))
 
     runtime_profiles: list[str] = []
     est_rt_bytes = 0
-    if needs_qwen:
-        if not rt.get("fullReady"):
-            runtime_profiles.append("full")
-            est_rt_bytes += int(3.0 * (1024 ** 3))
-    elif needs_core_only or needs_whisper:
-        if not rt.get("coreReady"):
-            runtime_profiles.append("core")
-            est_rt_bytes += int(0.15 * (1024 ** 3))
-    if needs_whisper and not rt.get("whisperReady"):
+    if not base_ok:
+        runtime_profiles.append("base")
+        est_rt_bytes += int(0.02 * (1024 ** 3))
+    if needs_sherpa and not sherpa_ok:
+        runtime_profiles.append("sherpa")
+        est_rt_bytes += int(0.03 * (1024 ** 3))
+    if needs_whisper and not whisper_ok:
         runtime_profiles.append("whisper")
         est_rt_bytes += int(0.08 * (1024 ** 3))
+    if needs_qwen and not qwen_ok:
+        runtime_profiles.append("qwen")
+        est_rt_bytes += int(3.0 * (1024 ** 3))
 
     missing_models = [t for t in selected if not (models.get(t) or {}).get("valid")]
     ready_models = [t for t in selected if t not in missing_models]
@@ -628,12 +717,14 @@ def plan_smart_deployment(
 
     names = "、".join(TIER_DISPLAY_SHORT[t] for t in selected)
     parts: list[str] = []
-    if "full" in runtime_profiles:
-        parts.append("自动安装完整 CUDA 运行库（8 线程 Torch + Qwen3-ASR）")
-    elif "core" in runtime_profiles:
-        parts.append("自动安装轻量核心运行库（免装 2.5GB CUDA Torch）")
+    if "base" in runtime_profiles:
+        parts.append("公共音频基础包（约 15 MB）")
+    if "sherpa" in runtime_profiles:
+        parts.append("ONNX 引擎（sherpa-onnx，约 21 MB）")
     if "whisper" in runtime_profiles:
-        parts.append("自动安装 Faster-Whisper 轻量引擎（约 80 MB）")
+        parts.append("Faster-Whisper 轻量引擎（约 80 MB）")
+    if "qwen" in runtime_profiles:
+        parts.append("8 线程 CUDA Torch + Qwen3-ASR 引擎")
 
     if missing_models:
         mb = total_model_bytes / (1024 * 1024)
@@ -642,13 +733,13 @@ def plan_smart_deployment(
         parts.append(f"8 线程下载 {miss_names}（约 {size_str}）")
 
     if not parts:
-        summary = f"已选 {names}：所需运行库与模型文件均已就绪，无需重复下载。"
+        summary = f"已选 {names}：所需最小运行库与模型文件均已就绪，无需重复下载。"
     else:
         tot_gb = est_total / (1024 ** 3)
         tot_note = f"预计总下载约 {tot_gb:.2f} GB" if tot_gb >= 1.0 else f"预计总下载约 {est_total / (1024 ** 2):.0f} MB"
         disk_note = f"，磁盘可用 {disk_free:.1f} GiB" if disk_free > 0 else ""
         warn = "（注意：可用空间偏紧！）" if not enough_disk else ""
-        summary = f"已选 {names} → 将依次：{'；'.join(parts)}（{tot_note}{disk_note}）{warn}。"
+        summary = f"已选 {names} → 仅安装所需最小项：{'；'.join(parts)}（{tot_note}{disk_note}）{warn}。"
 
     primary_profile = runtime_profiles[0] if runtime_profiles else None
     return {
