@@ -361,6 +361,7 @@ def check_exit_safety_guards():
     assert "CustomCheckListBox" in rc_src and "wx.CheckListBox(" not in rc_src and "event.Skip()" in rc_src
     assert "wx.TE_DONTWRAP" in rc_src and "start_smart_deploy" in rc_src
     assert "wx.Gauge" in rc_src and "PopupMenu(" in rc_src and "EVT_CONTEXT_MENU" in rc_src
+    assert "确认智能部署清单" in rc_src and "Check(i, False)" in rc_src
     assert rc_src.index("self.runtime_dir_ctrl =") < rc_src.index("self.model_dir_ctrl ="), "运行环境目录必须放在模型目录之前"
     assert "_build_runtime_page" not in rc_src, "模型与运行环境必须合并为单个智能部署页面"
     assert "modelDirectory" in rc_src and "recognizerRuntimeDirectory" in rc_src

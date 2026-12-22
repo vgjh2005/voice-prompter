@@ -419,6 +419,15 @@ class RecognitionCenterDialog(wx.Dialog):
             self.progress_label.SetLabel("当前进度：请先在上方列表中按空格勾选至少一个需要使用的模型！")
             self._ctrl.announce("请先至少勾选一个需要使用的识别模型")
             return
+        plan_text = self.plan_label.GetLabel()
+        ans = wx.MessageBox(
+            f"请确认本次智能部署内容：\n\n{plan_text}\n\n确认开始吗？",
+            "确认智能部署清单",
+            wx.YES_NO | wx.YES_DEFAULT | wx.ICON_QUESTION,
+            self,
+        )
+        if ans != wx.YES:
+            return
         model_dir = self.model_dir_ctrl.GetValue().strip()
         runtime_dir = self.runtime_dir_ctrl.GetValue().strip()
         mirror = self._selected_mirror()
@@ -535,14 +544,14 @@ class RecognitionCenterDialog(wx.Dialog):
             items.append(f"{rec_tag}{title}（约 {size_str}，{note}）— 模型：{state}；{rt_name}：{rt_state}")
 
         self.model_checklist.Set(items)
-        if not self._user_touched_checks:
-            ready_tiers = [t for t in TIER_ORDER if (self._models.get(t) or {}).get("valid")]
-            defaults = set(ready_tiers) if ready_tiers else set(self._recommended_tiers())
-            for i, t in enumerate(TIER_ORDER):
-                self.model_checklist.Check(i, t in defaults)
-        else:
+        # 绝不在用户不知情时静默预勾选任何模型（防止列表底部的硬件推荐项被误连带下载 CUDA PyTorch）；
+        # 初次打开全部默认未选中，用户手动勾选后保留用户的勾选状态。
+        if self._user_touched_checks:
             for i, t in enumerate(TIER_ORDER):
                 self.model_checklist.Check(i, t in prev_checked)
+        else:
+            for i in range(len(TIER_ORDER)):
+                self.model_checklist.Check(i, False)
         self.model_checklist.SetSelection(prev_sel if 0 <= prev_sel < len(items) else 0)
         self._update_smart_plan_label()
 
