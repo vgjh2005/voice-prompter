@@ -89,8 +89,6 @@ def get(key: str, default=None):
         value = _FALLBACK_STORE.get(key, _resolve_default(key) if default is None else default)
     if key in {"modelDirectory", "lyricsDirectory", "languagesDirectory"} and not value:
         return DEFAULTS[key]
-    if key == "tier" and str(value or "").strip().lower() == "whisper":
-        return "auto"
     return value
 
 

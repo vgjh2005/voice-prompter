@@ -588,7 +588,7 @@ def test_smart_deploy_planner_and_multi_select():
     models_low_only = {**models_none, "low": {"valid": True, "totalBytes": 230 * 1024 * 1024}}
     models_all = {k: {"valid": True, "totalBytes": v["totalBytes"]} for k, v in models_none.items()}
 
-    # 逐组独立最小依赖矩阵核验（已移除 OpenAI Whisper）：
+    # 逐组独立最小依赖矩阵核验：
     assert rt_mod.plan_smart_deployment(["low"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa"]
     assert rt_mod.plan_smart_deployment(["firered"], empty_rt, models_none)["runtimeProfiles"] == ["base", "sherpa"]
     assert rt_mod.plan_smart_deployment(["medium"], empty_rt, models_none)["runtimeProfiles"] == ["base", "qwen"]
@@ -680,7 +680,7 @@ def test_smart_deploy_planner_and_multi_select():
                 assert writer.done.wait(timeout=15.0), "smartDeploy 未在超时内完成"
                 comp = next(p for et, p in writer.events if et == "deployComplete")
                 assert comp["ok"] is True and not comp.get("skipped")
-                assert installed_profiles == ["base", "sherpa", "qwen"], f"多选 low+medium 应精确安装 base+sherpa+qwen（绝不装 whisper）：{installed_profiles}"
+                assert installed_profiles == ["base", "sherpa", "qwen"], f"多选 low+medium 应精确安装 base+sherpa+qwen：{installed_profiles}"
                 assert comp["models"]["low"]["valid"] is True and comp["models"]["medium"]["valid"] is True
 
                 # 第二次重复点击 -> 0 安装、0 下载秒跳过！
@@ -729,9 +729,8 @@ def test_five_recommendations_e2e():
         )
         assert fname == whl_name and url.endswith(whl_name)
 
-    # 2) 4 档核心识别模型 + 2 个可选增强组件清单校验（已丢弃 OpenAI Whisper）+ 最小依赖推算
+    # 2) 4 档核心识别模型 + 2 个可选增强组件清单校验 + 最小依赖推算
     manifest = models_mod.load_manifest()
-    assert "whisper" not in manifest, "OpenAI Whisper 档位应已彻底移除"
     for t in ("low", "firered", "vad_neural", "medium", "high", "aligner"):
         assert t in manifest and manifest[t]["files"]
         for fname, meta in manifest[t]["files"].items():

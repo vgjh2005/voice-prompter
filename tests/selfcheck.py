@@ -488,16 +488,8 @@ def check_exit_safety_guards():
 def check_phase1_asr_enhancements():
     import numpy as np
     from sidecar import asr as asr_mod
-    from voicePrompter import settings as vp_settings
 
-    # 1. OpenAI Whisper 已彻底移除，旧配置 tier="whisper" 自动回退为 "auto"
-    assert not hasattr(asr_mod, "FasterWhisperASR")
-    vp_settings.reset_fallback()
-    vp_settings.update({"tier": "whisper"})
-    assert vp_settings.get("tier") == "auto"
-    vp_settings.reset_fallback()
-
-    # 2. SenseVoice 富文本事件解析与非人声短幻听门控（长歌词放行，纯 BGM/掌声短噪音拦截）
+    # 1. SenseVoice 富文本事件解析与非人声短幻听门控（长歌词放行，纯 BGM/掌声短噪音拦截）
     assert asr_mod.parse_sensevoice_event("<|BGM|>", "") == "bgm"
     assert asr_mod.parse_sensevoice_event("", "<|zh|><|NEUTRAL|><|Applause|>啪") == "applause"
     assert asr_mod.parse_sensevoice_emotion("", "<|zh|><|HAPPY|><|Speech|>好") == "happy"

@@ -148,9 +148,6 @@ class ModelStore:
     def choose_tier(self, requested: str = "auto") -> tuple[str, Path]:
         statuses = self.inspect_all(verify_hash=False)
         req = (requested or "auto").strip().lower()
-        # 兼容旧版本保存了已移除的 whisper 档位：平滑回退到自动选择。
-        if req == "whisper":
-            req = "auto"
         if req != "auto":
             st = statuses.get(req)
             if not st or st.get("kind", "asr") != "asr":
