@@ -21,9 +21,17 @@ MODE_LABELS = {
 TIER_LABELS = {
     "auto": "自动选择（推荐）",
     "low": "轻量档（SenseVoiceSmall Q8，纯 CPU 开箱即用）",
-    "firered": "FireRedASR-AED-L（中文/方言/带伴奏演唱强项，免 PyTorch）",
-    "medium": "平衡档（Qwen3-ASR-0.6B）",
-    "high": "高精度档（Qwen3-ASR-1.7B）",
+    "medium_gguf": "轻量 GPU 档（Qwen3-ASR-0.6B Q8_0 GGUF，Vulkan/CPU 免 PyTorch）",
+    "high_gguf": "高精 GPU 档（Qwen3-ASR-1.7B Q8_0 GGUF，Vulkan/CPU 免 PyTorch）",
+    "medium": "平衡档（Qwen3-ASR-0.6B 原精度 PyTorch）",
+    "high": "高精度档（Qwen3-ASR-1.7B 原精度 PyTorch）",
+    "firered": "FireRedASR-AED-L（中文/方言/带伴奏演唱，免 PyTorch）",
+}
+
+COMPUTE_DEVICE_LABELS = {
+    "auto": "自动选择（推荐，Vulkan GPU 优先，失败自动回退 CPU）",
+    "gpu": "优先 GPU（Vulkan 加速）",
+    "cpu": "仅 CPU（不占用显存）",
 }
 
 DOWNLOAD_MIRROR_LABELS = {
@@ -88,6 +96,7 @@ DEFAULTS = {
     "mode": "speech",
     "language": "auto",
     "tier": "auto",
+    "computeDevice": "auto",
     "matchPreset": "standard",
     "phoneticMatching": True,
     "promptTiming": "standard",
@@ -96,6 +105,10 @@ DEFAULTS = {
     "commandLayerSticky": False,
     "clipboardMonitor": False,
     "restoreSession": True,
+
+    # 句内忘词/卡壳自动提醒（读到一半或读完没接上时及时续词）
+    "stallReminderEnabled": True,
+    "stallReminderSeconds": 2.0,
 
     # 唱歌提前提词（LRC 时间轴 + 伴奏/弹唱）
     "lookaheadMarginSeconds": 1.0,      # 念完提词后留给歌手吸气准备的反应余量（秒）
@@ -132,6 +145,13 @@ DEFAULTS = {
     "promptVolumeYue": 100,
     "promptOutputDevice": "default",    # 独立输出设备（默认跟随 NVDA 或指定耳机/副声卡）
     "promptEarChannel": "both",         # both / left / right
+    "voiceDriverProfiles": "{}",        # JSON：为每种语音接口记住各自参数（音色/语速/语调/音量）
+
+    # 自定义语音命令（直播免手控制 + 防误触前缀）
+    "voiceCommandsEnabled": True,
+    "voiceCommandPrefix": "",
+    "voiceCommandsAllowWhileFollowing": True,
+    "voiceCommands": "{}",
 
     # 模型、语言包与运行环境
     "modelDirectory": DEFAULT_MODEL_DIR,
@@ -173,6 +193,40 @@ PROMPT_CONFIG = {
     "fastIntervalSeconds": 2.2,
     "speechProtectionSeconds": 0.35,
 }
+
+DEFAULT_VOICE_COMMANDS: dict[str, list[str]] = {
+    "prev_sentence": ["上一句", "回上一句"],
+    "next_sentence": ["下一句", "跳下一句"],
+    "repeat_current": ["再读一遍", "重报当前句", "再念一遍"],
+    "restart_document": ["从头开始", "回到第一句"],
+    "search_song": ["搜索歌曲", "搜歌", "搜索歌词", "找歌词"],
+    "sing_search": ["哼唱识别", "唱一句找歌词", "听歌找歌词", "听唱识曲"],
+    "lang_zh": ["切换到国语", "切换国语", "切换普通话", "普通话模式", "国语模式"],
+    "lang_yue": ["切换到粤语", "切换粤语", "粤语模式", "切换广东话"],
+    "lang_auto": ["自动语言", "恢复自动语言", "自动识别语言"],
+    "repeat_next": ["提前听下一句", "报下一句"],
+    "pause": ["暂停提词", "暂停跟随", "提词暂停"],
+    "resume": ["继续提词", "恢复跟随", "继续跟随"],
+    "stop": ["停止提词", "停止跟随", "结束提词"],
+    "cycle_mode": ["切换模式", "切换工作模式"],
+}
+
+VOICE_COMMAND_LABELS: list[tuple[str, str]] = [
+    ("prev_sentence", "上一句"),
+    ("next_sentence", "下一句"),
+    ("repeat_current", "再读一遍（重报当前句）"),
+    ("restart_document", "从头开始（回到第 1 句）"),
+    ("search_song", "搜索歌曲（前缀，后面直接念歌名或歌词）"),
+    ("sing_search", "哼唱识别 / 听唱找歌词"),
+    ("lang_zh", "切换到国语（普通话）"),
+    ("lang_yue", "切换到粤语"),
+    ("lang_auto", "切换到自动语言"),
+    ("repeat_next", "提前听下一句"),
+    ("pause", "暂停提词"),
+    ("resume", "继续提词"),
+    ("stop", "停止提词"),
+    ("cycle_mode", "切换工作模式"),
+]
 
 # 运行超时与定时器常量
 UI_POLL_MS = 100

@@ -43,7 +43,7 @@ def probe_gpu() -> dict:
     return {"cudaAvailable": False, "name": "", "vramGiB": 0.0}
 
 
-def runtime_available(runtime: str) -> bool:
+def runtime_available(runtime: str, model_dir: str | Path | None = None) -> bool:
     """使用 importlib.util.find_spec 毫秒级独立校验每组模型的全部必需依赖（含公共音频基础层）。"""
     import importlib.util
 
@@ -54,6 +54,9 @@ def runtime_available(runtime: str) -> bool:
         return False
     if runtime in {"sensevoice", "firered", "sherpa"}:
         return has_all("sherpa_onnx")
+    if runtime == "llama":
+        from .runtime_manager import find_llama_server
+        return find_llama_server(model_dir) is not None
     if runtime == "qwen":
         return has_all("torch", "qwen_asr", "transformers", "accelerate", "librosa", "soundfile", "nagisa")
     return False
@@ -100,7 +103,7 @@ class ModelStore:
             "version": info["version"],
             "runtime": info["runtime"],
             "kind": info.get("kind", "asr"),
-            "runtimeReady": runtime_available(info["runtime"]),
+            "runtimeReady": runtime_available(info["runtime"], model_dir=self.root),
             "valid": valid,
             "path": str(folder),
             "totalBytes": total_size,
@@ -159,12 +162,13 @@ class ModelStore:
             return req, Path(st["path"])
 
         gpu = probe_gpu()
-        # 自动选择：有足够显存优先 Qwen 高/平衡档，其次 FireRedASR（中文唱歌强项），再其次 SenseVoice 轻量档。
-        order = ["firered", "low"]
+        # 自动选择：优先已就绪的高性价比 GGUF 档位，再回退到原精度 PyTorch 档位、轻量档与 FireRedASR。
+        order = ["low", "firered"]
         if gpu["cudaAvailable"] and gpu["vramGiB"] >= TIER_VRAM_GIB["medium"]:
             order.insert(0, "medium")
         if gpu["cudaAvailable"] and gpu["vramGiB"] >= TIER_VRAM_GIB["high"]:
             order.insert(0, "high")
+        order = ["high_gguf", "medium_gguf", *order]
         for candidate in order:
             st = statuses.get(candidate)
             if st and st["valid"] and st["runtimeReady"]:

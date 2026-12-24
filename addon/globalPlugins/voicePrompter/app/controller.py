@@ -38,7 +38,7 @@ from ..config import (
     UI_POLL_MS,
     VALID_MODES,
 )
-from ..core.document import DocumentError, TimedDocument, load_text_file
+from ..core.document import DocumentError, TimedDocument, extract_remaining_text, load_text_file, normalize_text
 from ..core.language import LanguageTracker, parse_voice_command
 from ..core.language_packs import get_registry
 from ..core.matcher import HybridMatcher
@@ -108,10 +108,17 @@ class PrompterController:
         self._announce_token = 0
         self._prompt_active = False
         self._prompt_started = 0.0
+        self._prompt_finished_at = 0.0
         self._prompt_language = "zh"
         self._protected_until = 0.0
         self._prepared_index = -1
         self._prepared_text = ""
+
+        # 句内忘词/卡壳续词提醒状态
+        self._last_progress_at = 0.0
+        self._last_progress_chars = 0
+        self._stall_reminded_count = 0
+        self._last_stall_remind_at = 0.0
 
         # 搜歌候选与听唱搜歌状态
         self.pending_candidates: list[SongCandidate] = []
@@ -155,11 +162,12 @@ class PrompterController:
 
         self._sync_store_basics()
         self._ui_timer.Start(UI_POLL_MS)
-        self.clipboard.set_enabled(settings.get("clipboardMonitor"), interval_ms=CLIPBOARD_POLL_MS)
+        self.clipboard.set_enabled(settings.get("clipboardMonitor"), interval_ms=CLIPBOARD_POLL_MS, getter=api.getClipData)
         self.ready = True
 
         self.call_later(400, self._warm_voices)
         self.call_later(600, self._preprobe_runtime_async)
+        self.call_later(1800, self._preload_asr_async)
         if settings.get("restoreSession") and self.session.load():
             wx.CallAfter(self.announce, "有可供恢复的提词会话，可在 NVDA 选项菜单的 Voice Prompter 中恢复")
         log.info("Voice Prompter 0.1.0 已加载")
@@ -167,6 +175,44 @@ class PrompterController:
     def _preprobe_runtime_async(self) -> None:
         import threading
         threading.Thread(target=self.runtime_selection, name="VP2RuntimeProbe", daemon=True).start()
+
+    def _preload_asr_async(self) -> None:
+        """空闲时在后台静默启动 Sidecar 并预热当前识别模型，让后续按下空格开始跟随实现近 0 秒冷启动！"""
+        if not self.ready or self.store.state.is_active:
+            return
+        import threading
+
+        def probe_and_dispatch():
+            try:
+                sel = self.runtime_selection()
+                if not sel.ready:
+                    return
+                models = self._offline_inspect_models(settings.get("modelDirectory"))
+                req_tier = str(settings.get("tier") or "auto")
+                has_ready = (
+                    any(m.get("valid") for t, m in models.items() if t in {"low", "medium_gguf", "high_gguf", "medium", "high", "firered"})
+                    if req_tier == "auto"
+                    else bool((models.get(req_tier) or {}).get("valid"))
+                )
+                if not has_ready:
+                    return
+                wx.CallAfter(self._send_preload_model)
+            except Exception:
+                pass
+
+        threading.Thread(target=probe_and_dispatch, name="VP2PreloadProbe", daemon=True).start()
+
+    def _send_preload_model(self) -> None:
+        if not self.ready or self.store.state.is_active:
+            return
+        if self._ensure_sidecar(announce_error=False):
+            self._sidecar.send(
+                make_command(
+                    "preloadModel",
+                    request_id=self._next_request_id(),
+                    config=self._recognition_config(include_context=False),
+                )
+            )
 
     @staticmethod
     def _alive(window) -> bool:
@@ -185,6 +231,12 @@ class PrompterController:
         self._pending_timers = [t for t in self._pending_timers if getattr(t, "IsRunning", lambda: False)()]
         self._pending_timers.append(timer)
         return timer
+
+    def _reset_stall_state(self) -> None:
+        self._last_progress_at = 0.0
+        self._last_progress_chars = 0
+        self._stall_reminded_count = 0
+        self._last_stall_remind_at = 0.0
 
     def _sync_store_basics(self) -> None:
         doc = self.document
@@ -281,6 +333,7 @@ class PrompterController:
         self.matcher.reset()
         self.rate_follower.reset()
         self.scheduler.reset()
+        self._reset_stall_state()
         self._prepared_index = -1
         self._prepared_text = ""
         self._completed_index = -1
@@ -416,16 +469,64 @@ class PrompterController:
         self._sidecar_ready = False
         cmd_prefix = [sel.python.path, sel.sidecar.path] if sel.mode == "source" else [sel.sidecar.path]
 
+        def _build_sidecar_env_and_cwd():
+            env = os.environ.copy()
+            env.pop("PYTHONHOME", None)
+            env.pop("PYTHONPATH", None)
+            env["PYTHONUNBUFFERED"] = "1"
+            prepend_dirs: list[str] = []
+            if sel.mode == "source" and sel.python.path:
+                py_path = Path(sel.python.path).resolve()
+                py_dir = py_path.parent
+                venv_root = py_dir.parent if py_dir.name.lower() == "scripts" else py_dir
+                for cand in (py_dir, venv_root, venv_root / "DLLs", venv_root / "Library" / "bin"):
+                    if cand.is_dir():
+                        prepend_dirs.append(str(cand))
+                pyvenv_cfg = venv_root / "pyvenv.cfg"
+                if pyvenv_cfg.is_file():
+                    try:
+                        for raw_line in pyvenv_cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+                            k, sep, v = raw_line.partition("=")
+                            if sep and k.strip().lower() == "home":
+                                home_dir = Path(v.strip())
+                                for cand in (home_dir, home_dir / "Library" / "bin", home_dir / "DLLs"):
+                                    if cand.is_dir():
+                                        prepend_dirs.append(str(cand))
+                                break
+                    except OSError:
+                        pass
+            # 移除 NVDA 自身目录，避免 NVDA 的 libffi-8.dll / libcrypto-3.dll 劫持独立或 Conda/venv Python 的 _ctypes 等扩展！
+            nvda_dir = str(getattr(globalVars, "appDir", "") or "").strip()
+            nvda_norm = os.path.normcase(os.path.abspath(nvda_dir)) if nvda_dir else ""
+            old_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+            filtered = [
+                p for p in old_parts
+                if not nvda_norm or os.path.normcase(os.path.abspath(p)) != nvda_norm
+            ]
+            seen_dirs: set[str] = set()
+            final_path: list[str] = []
+            for p in (*prepend_dirs, *filtered):
+                norm = os.path.normcase(os.path.abspath(p))
+                if norm not in seen_dirs:
+                    seen_dirs.add(norm)
+                    final_path.append(p)
+            env["PATH"] = os.pathsep.join(final_path)
+            cwd = str(Path(sel.sidecar.path).resolve().parent.parent)
+            if not os.path.isdir(cwd):
+                cwd = str(Path(sel.sidecar.path).resolve().parent)
+            return env, cwd
+
         def popen(_exe, args):
             log_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "VoicePrompterV2"
             log_dir.mkdir(parents=True, exist_ok=True)
             err_stream = (log_dir / "sidecar-last.log").open("ab")
             creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            env, cwd = _build_sidecar_env_and_cwd()
             try:
                 return subprocess.Popen(
                     [*cmd_prefix, *args],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err_stream,
-                    bufsize=0, creationflags=creationflags,
+                    bufsize=0, env=env, cwd=cwd, creationflags=creationflags,
                 )
             finally:
                 err_stream.close()
@@ -485,7 +586,8 @@ class PrompterController:
         backend = settings.get("audioBackend")
         return {
             "tier": settings.get("tier"),
-            "language": self.language.language if self.language.locked else "auto",
+            "computeDevice": settings.get("computeDevice"),
+            "language": self.language.mode,
             "languageProfiles": self.language_packs.sidecar_profiles(),
             "audioBackend": backend,
             "wasapiDevice": settings.get("wasapiDevice"),
@@ -548,6 +650,7 @@ class PrompterController:
         self.matcher.reset()
         self.rate_follower.reset_sentence()
         self.scheduler.reset()
+        self._reset_stall_state()
         self._completed_index = -1
         self._awaiting_initial_prompt = self.document is not None
         self.store.update(run_state="loading", microphone_status="loading")
@@ -810,6 +913,13 @@ class PrompterController:
             if active:
                 self.scheduler.sync_media_timeline(pos, playing, time.monotonic())
             self.store.update(media_synced=bool(active and playing), media_title=title, media_position=pos)
+            return
+
+        if kind == "modelPreloaded":
+            if event.get("ok"):
+                tier = str(event.get("tier") or self.store.state.actual_tier)
+                self.store.update(actual_tier=tier, recognizer_status="已预热就绪")
+                log.info("Voice Prompter 2 后台模型预热完成（tier=%s，耗时 %.2fs）", tier, float(event.get("seconds") or 0.0))
             return
 
         if kind == "devices":
@@ -1086,12 +1196,17 @@ class PrompterController:
         if run == "song_search":
             return
 
-        # 2. 免手语音指令（语言切换 / 暂停恢复 / 候选歌单数字确认 / 非跟随态搜歌）
+        # 2. 自定义免手语音命令（支持直播防误触前缀、上一句/下一句/再读一遍/从头开始/搜歌/哼唱识别/切换语种等）
         if is_final:
             cmd = parse_voice_command(
                 text,
                 following=(run == "following"),
                 has_candidates=bool(self.pending_candidates),
+                registry=self.language_packs,
+                commands=settings.get_effective_voice_commands(self.language_packs.custom_packs()),
+                prefix=str(settings.get("voiceCommandPrefix") or ""),
+                enabled=bool(settings.get("voiceCommandsEnabled")),
+                allow_while_following=bool(settings.get("voiceCommandsAllowWhileFollowing")),
             )
             if cmd is not None:
                 self._execute_voice_command(*cmd)
@@ -1102,13 +1217,6 @@ class PrompterController:
         if run != "following" or self.document is None:
             self.rate_follower.note_timing(now, run == "paused", protected)
             return
-
-        if is_final and self.language.mode == "auto" and not self.language.locked:
-            if self.language.observe(str(event.get("language", "unknown"))):
-                self._send_language_config()
-                self.rate_follower.reset()
-                self._sync_store_basics()
-                self.announce(f"已自动锁定{self.language_packs.display_name(self.language.language)}")
 
         if protected:
             self.rate_follower.note_timing(now, False, True)
@@ -1130,10 +1238,14 @@ class PrompterController:
         )
         ev = decision.evidence
         if ev is not None and ev.index == self.document.index:
+            if ev.matched_end > self._last_progress_chars:
+                self._last_progress_chars = ev.matched_end
+                self._last_progress_at = now
+                self._stall_reminded_count = 0
             self.rate_follower.note(
                 self.document.index, len(self.document.current.normalized), ev.position, now, False, False,
             )
-            # 弹唱或无 SMTC 时用人声校准虚拟时钟；伴奏同步且 SMTC 活跃时用首句人声自动锁前奏偏移！
+            # 弹唱或无 SMTC 时用人声校准虚拟时钟；伴奏同步且 SMTC/MPC-HC 活跃时用首句人声自动锁前奏偏移！
             if self.document.is_timed:
                 if self.store.state.media_synced:
                     if is_final and ev.similarity >= 0.72 and ev.coverage >= 0.45 and not self.scheduler._offset_locked:
@@ -1144,7 +1256,16 @@ class PrompterController:
                     self.scheduler.calibrate_from_asr(self.document, ev.index, now)
 
         if decision.lost:
-            self.announce("暂时失去位置，请重唱当前句或手动跳句")
+            if bool(settings.get("stallReminderEnabled")) and self.document.mode != "singing_accompaniment":
+                rescue = (
+                    extract_remaining_text(self.document.current.text, self._last_progress_chars, overlap_chars=2)
+                    if self._last_progress_chars > 0
+                    else self.document.current.text
+                )
+                self._last_stall_remind_at = now
+                self._speak_prompt_text(rescue or self.document.current.text)
+            else:
+                self.announce("暂时失去位置，请重唱当前句或手动跳句")
         if decision.prepare and self.document.next is not None:
             self._prepared_index = self.document.index + 1
             self._prepared_text = self._build_prompt_text(self._prepared_index)
@@ -1179,10 +1300,22 @@ class PrompterController:
                 self._set_paused(False)
             elif value == "stop":
                 self.stop_follow()
-            elif value == "search_sing":
+            elif value in {"search_sing", "sing_search"}:
+                if self.store.state.run_state == "following":
+                    self.stop_follow(announce=False)
                 self.toggle_sing_search()
             elif value == "repeat_current":
                 self.repeat_current()
+            elif value == "repeat_next":
+                self.repeat_next()
+            elif value == "next_sentence":
+                self.next_sentence()
+            elif value == "prev_sentence":
+                self.previous_sentence()
+            elif value == "restart_document":
+                self.restart_document()
+            elif value == "cycle_mode":
+                self.cycle_mode()
 
     # ---------- 推进、手动翻句与时间轴提前报词 ----------
     def _build_prompt_text(self, index: int) -> str:
@@ -1208,6 +1341,7 @@ class PrompterController:
         self._completed_index = -1
         self.matcher.reset()
         self.rate_follower.reset_sentence()
+        self._reset_stall_state()
         self.scheduler.mark_cued(index)
         self.session.save(self.document)
         self._sync_store_basics()
@@ -1265,6 +1399,41 @@ class PrompterController:
                 elif act.kind == "beep":
                     self.voice.beep(lang)
 
+        # 句内忘词/卡壳自动提醒：演讲与弹唱清唱模式下，若当前句读到一半停住或刚听完没接上，及时续报未读完部分！
+        if (
+            self.store.state.run_state == "following"
+            and self.document is not None
+            and self.document.mode != "singing_accompaniment"
+            and bool(settings.get("stallReminderEnabled"))
+            and not self._prompt_active
+            and now >= self._protected_until
+            and self._stall_reminded_count < 2
+            and self._completed_index != self.document.index
+        ):
+            idle_since = max(self._prompt_finished_at, self._last_progress_at, self._last_stall_remind_at)
+            if idle_since > 0.0:
+                base_wait = max(0.8, float(settings.get("stallReminderSeconds") or 2.0))
+                sing_extra = 0.6 if self.document.mode == "singing_live" else 0.0
+                if self._last_progress_chars > 0:
+                    # 已经读了一半但卡住：只精准续报未读完的后半句（带 2 字重叠方便顺畅接词）
+                    wait_sec = (base_wait + sing_extra) * (1.0 if self._stall_reminded_count == 0 else 1.5)
+                    if now - idle_since >= wait_sec:
+                        remainder = extract_remaining_text(
+                            self.document.current.text, self._last_progress_chars, overlap_chars=2,
+                        )
+                        if len(normalize_text(remainder)) >= 2:
+                            self._stall_reminded_count += 1
+                            self._last_stall_remind_at = now
+                            self._speak_prompt_text(remainder)
+                else:
+                    # 语音库刚念完整句，但用户愣住一直没开口：稍等后重报当前句（演讲模式更快，清唱稍宽）
+                    start_extra = 1.5 if self.document.mode == "speech" else 2.6
+                    wait_sec = (base_wait + start_extra) * (1.0 if self._stall_reminded_count == 0 else 1.6)
+                    if now - idle_since >= wait_sec:
+                        self._stall_reminded_count += 1
+                        self._last_stall_remind_at = now
+                        self._speak_prompt_text(self.document.current.text)
+
         # 心跳超时自愈
         limit = HEARTBEAT_TIMEOUT_SECONDS if self._sidecar_ready else PROCESS_START_TIMEOUT_SECONDS
         if self._sidecar and self._sidecar.running and now - self._last_heartbeat > limit:
@@ -1279,7 +1448,7 @@ class PrompterController:
             self._protected_until = 0.0
 
     def _on_clipboard_tick(self, _event) -> None:
-        busy = self.store.state.run_state in {"following", "paused", "song_search"}
+        busy = self.store.state.run_state in {"loading", "following", "paused", "song_search"}
         self.clipboard.poll(api.getClipData, busy=busy)
 
     def _on_clipboard_toggle(self, enabled: bool) -> None:
@@ -1290,7 +1459,7 @@ class PrompterController:
     def toggle_clipboard(self) -> None:
         nxt = not settings.get("clipboardMonitor")
         settings.update({"clipboardMonitor": nxt})
-        self.clipboard.set_enabled(nxt, interval_ms=CLIPBOARD_POLL_MS)
+        self.clipboard.set_enabled(nxt, interval_ms=CLIPBOARD_POLL_MS, getter=api.getClipData)
 
     def next_sentence(self) -> None:
         if not self.document:
@@ -1301,6 +1470,7 @@ class PrompterController:
             return
         self.matcher.reset()
         self.rate_follower.reset_sentence()
+        self._reset_stall_state()
         self.session.save(self.document)
         self._sync_store_basics()
         self._send_context_update()
@@ -1315,10 +1485,26 @@ class PrompterController:
             return
         self.matcher.reset()
         self.rate_follower.reset_sentence()
+        self._reset_stall_state()
         self.session.save(self.document)
         self._sync_store_basics()
         self._send_context_update()
         self._speak_prompt(self.document.index)
+
+    def restart_document(self) -> None:
+        if not self.document:
+            self.announce("尚未载入文稿")
+            return
+        self.document.set_position(0)
+        self._completed_index = -1
+        self.matcher.reset()
+        self.rate_follower.reset_sentence()
+        self.scheduler.reset()
+        self._reset_stall_state()
+        self.session.save(self.document, force=True)
+        self._sync_store_basics()
+        self._send_context_update()
+        self._speak_prompt_text(f"从头开始。{self.document.current.text}")
 
     def repeat_current(self) -> None:
         if not self.document:
@@ -1351,6 +1537,7 @@ class PrompterController:
         self.document.set_position(number - 1)
         self.matcher.reset()
         self.rate_follower.reset_sentence()
+        self._reset_stall_state()
         self.session.save(self.document)
         self._sync_store_basics()
         self._send_context_update()
@@ -1444,13 +1631,12 @@ class PrompterController:
 
     def _send_language_config(self) -> None:
         if self._sidecar and self._sidecar.running:
-            lang = self.language.language if self.language.locked else "auto"
             self._sidecar.send(
                 make_command(
                     "configure",
                     session=self._session_id,
                     config={
-                        "language": lang,
+                        "language": self.language.mode,
                         "languageProfiles": self.language_packs.sidecar_profiles(),
                     },
                 )
@@ -1540,6 +1726,7 @@ class PrompterController:
             return
         self._prompt_active = False
         now = time.monotonic()
+        self._prompt_finished_at = now
         self._protected_until = (
             now + PROMPT_CONFIG["speechProtectionSeconds"]
             if self.store.state.run_state == "following" else 0.0
@@ -1627,6 +1814,8 @@ class PrompterController:
             "modelDirectory" in new_values
             and (settings.get("modelDirectory") or "") != (new_values.get("modelDirectory") or "")
         )
+        old_tier = settings.get("tier")
+        old_dev = settings.get("computeDevice")
         old_ear = settings.get("promptEarChannel")
         settings.update(new_values)
         if runtime_changed:
@@ -1646,7 +1835,7 @@ class PrompterController:
             wx.CallAfter(self.refresh_models)
 
         self.lyrics_library.set_directory(settings.get("lyricsDirectory"))
-        self.clipboard.set_enabled(bool(settings.get("clipboardMonitor")), interval_ms=CLIPBOARD_POLL_MS)
+        self.clipboard.set_enabled(bool(settings.get("clipboardMonitor")), interval_ms=CLIPBOARD_POLL_MS, getter=api.getClipData)
         if settings.get("language") == "auto":
             self.language.set_auto()
         else:
@@ -1664,11 +1853,8 @@ class PrompterController:
             ))
 
         if voice_restarted:
-            import threading
-            def restart_voices():
-                self.voice.close()
-                self._warm_voices()
-            threading.Thread(target=restart_voices, daemon=True).start()
+            self.voice.close_async()
+            self._warm_voices()
         elif old_ear != settings.get("promptEarChannel"):
             self.voice.apply_ear_channel(settings.get("promptEarChannel"))
 
@@ -1676,6 +1862,12 @@ class PrompterController:
             self.document.change_mode(settings.get("mode"))
         self._sync_media_sync_state()
         self._sync_store_basics()
+        if not self.store.state.is_active and (
+            ("tier" in new_values and new_values.get("tier") != old_tier)
+            or ("computeDevice" in new_values and new_values.get("computeDevice") != old_dev)
+            or model_dir_changed
+        ):
+            self.call_later(400, self._preload_asr_async)
         self.announce("Voice Prompter 设置已保存并应用")
 
     def open_recognition_center(self, section: str = "overview", parent=None) -> None:

@@ -11,8 +11,11 @@ MAX_TEXT_BYTES = 2 * 1024 * 1024
 MAX_CHARS = 300_000
 MAX_UTTERANCES = 10_000
 
-_SENTENCE_SPLIT = re.compile(r"(?<=[。！？!?；;…])")
-_CLAUSE_SPLIT = re.compile(r"(?<=[，,、：:])")
+_STRONG_PUNCT_SPLIT = re.compile(r"(?<=[。！？；…])|(?<=[!?])|(?<=\.)(?=\s|$)")
+_CLAUSE_PUNCT_SPLIT = re.compile(
+    r"(?<=[，、：])|(?<=[,:])(?=\s|$|[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af])"
+)
+_WIDE_SPACE_SPLIT = re.compile(r"[ \t]{2,}|　+")
 _NON_CONTENT = re.compile(r"[^\w\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff\uac00-\ud7af]+")
 _STAGE_TAG = re.compile(r"[\[\(（【][^\]\)）】]{1,20}[\]\)）】]")
 _LATIN_WORD_RE = re.compile(r"[a-zA-Z0-9]+")
@@ -278,51 +281,145 @@ def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
     return utterances, metadata
 
 
-def _split_long_speech_line(line: str, limit: int = 28) -> list[str]:
-    if len(normalize_text(line)) <= limit:
-        return [line]
-    pieces: list[str] = []
-    current = ""
-    for part in _CLAUSE_SPLIT.split(line):
-        part = part.strip()
-        if not part:
+def extract_remaining_text(text: str, matched_norm_end: int, overlap_chars: int = 2) -> str:
+    """将归一化后的已读字符进度精确映射回原文，返回未读完的后半句（带少量重叠便于顺畅接词）。"""
+    raw = (text or "").strip()
+    if not raw or matched_norm_end <= 0:
+        return raw
+    # 构建原文字符下标与 normalize_text 下标的映射（同步跳过舞台标记与标点）
+    cleaned_mask = [True] * len(raw)
+    for m in _STAGE_TAG.finditer(raw):
+        for i in range(m.start(), m.end()):
+            cleaned_mask[i] = False
+
+    norm_to_raw: list[int] = []
+    for idx, ch in enumerate(raw):
+        if not cleaned_mask[idx]:
             continue
-        if current and len(normalize_text(current + part)) > limit:
-            pieces.append(current)
-            current = part
-        else:
-            current += part
-    if current:
-        pieces.append(current)
-    result: list[str] = []
-    for item in pieces:
-        while len(item) > limit + 8:
-            result.append(item[:limit])
-            item = item[limit:]
-        if item:
-            result.append(item)
-    return result
+        piece = _NON_CONTENT.sub("", unicodedata.normalize("NFKC", ch))
+        if piece:
+            for _ in piece:
+                norm_to_raw.append(idx)
+
+    total_norm = len(norm_to_raw)
+    if total_norm <= 0:
+        return raw
+    if matched_norm_end >= total_norm:
+        return ""
+    ov = overlap_chars if matched_norm_end >= max(3, overlap_chars + 1) else 0
+    start_norm = max(0, matched_norm_end - ov)
+    raw_start = norm_to_raw[start_norm]
+    remainder = raw[raw_start:].lstrip(" ，,、：:。！？!?；;…\t")
+    return remainder or raw[raw_start:].strip()
 
 
-def segment_plain_text(text: str, mode: str = "speech") -> list[Utterance]:
-    """按演讲或唱歌模式切分纯文本为句序列。"""
-    singing = mode != "speech"
+def _hard_split_long_clause(clause: str, target_max: int = 16, hard_max: int = 24) -> list[str]:
+    """对没有任何标点的超长连续片段按空格或字数安全切分，避免单句过长记不住。"""
+    clause = clause.strip()
+    if not clause:
+        return []
+    if spoken_unit_count(clause) <= hard_max:
+        return [clause]
+    # 优先尝试按多空格 / 全角空格拆分（中文纯歌词常见）
+    wide_parts = [p.strip() for p in _WIDE_SPACE_SPLIT.split(clause) if p.strip()]
+    if len(wide_parts) > 1:
+        out: list[str] = []
+        for p in wide_parts:
+            out.extend(_hard_split_long_clause(p, target_max=target_max, hard_max=hard_max))
+        return out
+    # 其次按普通空格（英文长句/中英混排）拆分
+    words = clause.split(" ")
+    if len(words) > 1:
+        pieces: list[str] = []
+        cur = ""
+        for w in words:
+            cand = f"{cur} {w}".strip() if cur else w
+            if cur and spoken_unit_count(cand) > target_max:
+                pieces.append(cur)
+                cur = w
+            else:
+                cur = cand
+        if cur:
+            pieces.append(cur)
+        if len(pieces) > 1:
+            return pieces
+    # 无空格纯汉字超长句：按 target_max 均匀切分，避免最后一段只剩 1-2 个字
+    n = len(clause)
+    chunks = max(2, (n + target_max - 1) // target_max)
+    step = (n + chunks - 1) // chunks
+    return [clause[i:i + step].strip() for i in range(0, n, step) if clause[i:i + step].strip()]
+
+
+def segment_plain_text(
+    text: str,
+    mode: str = "speech",
+    *,
+    min_units: float = 5.0,
+    max_units: float = 16.0,
+    hard_max_units: float = 24.0,
+) -> list[Utterance]:
+    """按标点优先切分纯文本为句序列，并智能合并过短分句（避免 1~4 字碎句漏跟，又防超长句记不住）。
+
+    规则：
+    1. 强标点（。！？!?；;…）与分句标点（，,、：:）均作为候选切分点，不再机械按整行死切；
+    2. 太短的分句（等效字数 < min_units，默认 5 字，如“大家好，”“其实，”）优先向后合并到同句下一分句
+       （合并后不超过 max_units），若处于句尾则尝试向前合并（不超过 hard_max_units）；
+    3. 无标点的超长行（> hard_max_units）再按空白或均匀字数安全拆分；
+    4. 无法合并的独立短句（如独立一行“谢谢！”）保留原样，由匹配器短句快速推进策略及时提示。
+    """
+    _ = mode  # 演讲与纯文本唱歌统一遵循逐标点 + 短句智能合并策略
     lines: list[str] = []
+
     for raw_line in (text or "").splitlines():
         stripped = raw_line.strip()
         if not stripped:
             continue
-        if singing:
-            # 唱歌模式严格按行分句；超长单行仅按明显标点适度拆分
-            if len(normalize_text(stripped)) > 36:
-                lines.extend(_split_long_speech_line(stripped, limit=24))
-            else:
-                lines.append(stripped)
-        else:
-            for sentence in _SENTENCE_SPLIT.split(stripped):
-                sentence = sentence.strip()
-                if sentence:
-                    lines.extend(_split_long_speech_line(sentence, limit=28))
+
+        # 1. 先按强标点拆成若干完整语义句，再按逗号/顿号/冒号拆成分句，保留每段是否以强标点结尾
+        raw_clauses: list[tuple[str, bool]] = []
+        strong_parts = [s.strip() for s in _STRONG_PUNCT_SPLIT.split(stripped) if s.strip()]
+        for s_part in strong_parts:
+            sub_parts = [p.strip() for p in _CLAUSE_PUNCT_SPLIT.split(s_part) if p.strip()]
+            for sub_idx, sub in enumerate(sub_parts):
+                is_strong_end = (sub_idx == len(sub_parts) - 1)
+                raw_clauses.append((sub, is_strong_end))
+
+        # 2. 智能合并过短分句（< min_units）
+        merged: list[tuple[str, bool]] = []
+        i = 0
+        total_raw = len(raw_clauses)
+        while i < total_raw:
+            cur_text, cur_strong = raw_clauses[i]
+            cur_units = spoken_unit_count(cur_text) if normalize_text(cur_text) else 0.0
+
+            # 向后吸收：当前分句太短且未到句末强标点 -> 与后一分句合并（只要不超 max_units）
+            while cur_units < min_units and not cur_strong and i + 1 < total_raw:
+                nxt_text, nxt_strong = raw_clauses[i + 1]
+                combined = f"{cur_text}{nxt_text}"
+                comb_units = spoken_unit_count(combined)
+                if comb_units <= max_units or cur_units < 3.0 and comb_units <= hard_max_units:
+                    cur_text = combined
+                    cur_strong = nxt_strong
+                    cur_units = comb_units
+                    i += 1
+                else:
+                    break
+
+            # 向前吸收：若仍是太短分句（如句尾“好不好？”或无法向后合并），尝试并入上一分句（同句未强结束优先）
+            if cur_units < min_units and merged:
+                prev_text, prev_strong = merged[-1]
+                combined_back = f"{prev_text}{cur_text}"
+                if not prev_strong and spoken_unit_count(combined_back) <= hard_max_units:
+                    merged[-1] = (combined_back, cur_strong)
+                    i += 1
+                    continue
+
+            merged.append((cur_text, cur_strong))
+            i += 1
+
+        # 3. 超长无标点分句安全拆分
+        for item_text, _strong in merged:
+            lines.extend(_hard_split_long_clause(item_text, target_max=int(max_units), hard_max=int(hard_max_units)))
 
     utterances: list[Utterance] = []
     for item in lines:

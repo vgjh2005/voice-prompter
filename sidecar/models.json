@@ -12,68 +12,56 @@
         "modelscope": "fengge2024/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
       },
       "files": {
-        "model.int8.onnx": {"size": 239233841, "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"},
-        "tokens.txt": {"size": 315894, "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"}
+        "model.int8.onnx": {
+          "size": 239233841,
+          "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+        },
+        "tokens.txt": {
+          "size": 315894,
+          "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+        }
       }
     },
-    "medium": {
-      "displayName": "Qwen3-ASR-0.6B",
-      "version": "2026-01-29",
-      "runtime": "qwen",
+    "medium_gguf": {
+      "displayName": "Qwen3-ASR-0.6B Q8_0 GGUF（Vulkan/CPU，免 PyTorch）",
+      "version": "2026-01-29-q8_0",
+      "runtime": "llama",
       "license": "Apache-2.0",
       "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
       "repositories": {
-        "huggingface": "Qwen/Qwen3-ASR-0.6B",
-        "modelscope": "Qwen/Qwen3-ASR-0.6B"
+        "huggingface": "ggml-org/Qwen3-ASR-0.6B-GGUF",
+        "modelscope": "ggml-org/Qwen3-ASR-0.6B-GGUF"
       },
       "files": {
-        "chat_template.json": {"size": 1161, "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"},
-        "config.json": {"size": 6193, "sha256": "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c"},
-        "generation_config.json": {"size": 142, "sha256": "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c"},
-        "merges.txt": {"size": 1671853, "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"},
-        "model.safetensors": {"size": 1876091704, "sha256": "79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea"},
-        "preprocessor_config.json": {"size": 330, "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"},
-        "tokenizer_config.json": {"size": 12487, "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"},
-        "vocab.json": {"size": 2776833, "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"}
+        "Qwen3-ASR-0.6B-Q8_0.gguf": {
+          "size": 804749536,
+          "sha256": "05c9e10cecb37f6fc0cac0e786195dba82f12c15021f0b8a09473dbf3b6f090d"
+        },
+        "mmproj-Qwen3-ASR-0.6B-Q8_0.gguf": {
+          "size": 214392544,
+          "sha256": "3b5e371a03e7d14bc1b5a66f38ff3c5eec3a99b3f96deb72b3814da9adafb16d"
+        }
       }
     },
-    "high": {
-      "displayName": "Qwen3-ASR-1.7B",
-      "version": "2026-01-29",
-      "runtime": "qwen",
+    "high_gguf": {
+      "displayName": "Qwen3-ASR-1.7B Q8_0 GGUF（Vulkan/CPU，高精免 PyTorch）",
+      "version": "2026-01-29-q8_0",
+      "runtime": "llama",
       "license": "Apache-2.0",
       "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
       "repositories": {
-        "huggingface": "Qwen/Qwen3-ASR-1.7B",
-        "modelscope": "Qwen/Qwen3-ASR-1.7B"
+        "huggingface": "ggml-org/Qwen3-ASR-1.7B-GGUF",
+        "modelscope": "ggml-org/Qwen3-ASR-1.7B-GGUF"
       },
       "files": {
-        "chat_template.json": {"size": 1161, "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"},
-        "config.json": {"size": 6194, "sha256": "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f"},
-        "generation_config.json": {"size": 142, "sha256": "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c"},
-        "merges.txt": {"size": 1671853, "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"},
-        "model-00001-of-00002.safetensors": {"size": 4220320824, "sha256": "a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6"},
-        "model-00002-of-00002.safetensors": {"size": 478200688, "sha256": "6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc"},
-        "model.safetensors.index.json": {"size": 64821, "sha256": "f994739fe38e5210b9e3e8ce6c6307315e2ceac3cb630e7b7414d69dce520f60"},
-        "preprocessor_config.json": {"size": 330, "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"},
-        "tokenizer_config.json": {"size": 12487, "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"},
-        "vocab.json": {"size": 2776833, "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"}
-      }
-    },
-    "firered": {
-      "displayName": "FireRedASR-AED-L int8（中文/唱歌强项，免 PyTorch）",
-      "version": "2025-02-16-int8",
-      "runtime": "firered",
-      "license": "Apache-2.0",
-      "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
-      "repositories": {
-        "huggingface": "csukuangfj/sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16",
-        "modelscope": "csukuangfj/sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16"
-      },
-      "files": {
-        "encoder.int8.onnx": {"size": 1293430814, "sha256": "e60cfef737a0ea324846a64eca8b9dae35898f353f4e34b62ad7e536e2d86add"},
-        "decoder.int8.onnx": {"size": 445469383, "sha256": "c08b9d0297ed17ad84087085e27a4adedcc4e8b3ef14770369f1665681cc507d"},
-        "tokens.txt": {"size": 71448, "sha256": "6907215aeb034f6926b26bf8abfd650f756781622480a2342ec1f29b2072cafe"}
+        "Qwen3-ASR-1.7B-Q8_0.gguf": {
+          "size": 2165035232,
+          "sha256": "cd5f5ce9d7c9c03ff47d54d7f2726e63a39e61e3001640c5d08b6e4d3aed1e6d"
+        },
+        "mmproj-Qwen3-ASR-1.7B-Q8_0.gguf": {
+          "size": 355709376,
+          "sha256": "24eaf9a96fa94fe36ed0c1de68d44cccdb3f2229ee614e5b1b5bab951bc37883"
+        }
       }
     },
     "vad_neural": {
@@ -87,7 +75,133 @@
         "huggingface": "csukuangfj/vad"
       },
       "files": {
-        "silero_vad_v5.onnx": {"size": 2313101, "sha256": "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396"}
+        "silero_vad_v5.onnx": {
+          "size": 2313101,
+          "sha256": "6b99cbfd39246b6706f98ec13c7c50c6b299181f2474fa05cbc8046acc274396"
+        }
+      }
+    },
+    "medium": {
+      "displayName": "Qwen3-ASR-0.6B",
+      "version": "2026-01-29",
+      "runtime": "qwen",
+      "license": "Apache-2.0",
+      "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
+      "repositories": {
+        "huggingface": "Qwen/Qwen3-ASR-0.6B",
+        "modelscope": "Qwen/Qwen3-ASR-0.6B"
+      },
+      "files": {
+        "chat_template.json": {
+          "size": 1161,
+          "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"
+        },
+        "config.json": {
+          "size": 6193,
+          "sha256": "76d3ae4601ce939830b2517f4a6cadb86cc51316c3900af6b020b051c21a478c"
+        },
+        "generation_config.json": {
+          "size": 142,
+          "sha256": "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c"
+        },
+        "merges.txt": {
+          "size": 1671853,
+          "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+        },
+        "model.safetensors": {
+          "size": 1876091704,
+          "sha256": "79d6cbd4c98c7bbffe9db2edac07f56cd6637d0d5944b27f6c2b8353840323ea"
+        },
+        "preprocessor_config.json": {
+          "size": 330,
+          "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+        },
+        "tokenizer_config.json": {
+          "size": 12487,
+          "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"
+        },
+        "vocab.json": {
+          "size": 2776833,
+          "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+        }
+      }
+    },
+    "high": {
+      "displayName": "Qwen3-ASR-1.7B",
+      "version": "2026-01-29",
+      "runtime": "qwen",
+      "license": "Apache-2.0",
+      "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
+      "repositories": {
+        "huggingface": "Qwen/Qwen3-ASR-1.7B",
+        "modelscope": "Qwen/Qwen3-ASR-1.7B"
+      },
+      "files": {
+        "chat_template.json": {
+          "size": 1161,
+          "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"
+        },
+        "config.json": {
+          "size": 6194,
+          "sha256": "2e74a751548b8ad7d7526d29365ad8144c345d8b412b1152d25dc6698452712f"
+        },
+        "generation_config.json": {
+          "size": 142,
+          "sha256": "1da527824d81e07118facff437e03f2e24a23311e3bdeb2368973fe77e5f275c"
+        },
+        "merges.txt": {
+          "size": 1671853,
+          "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+        },
+        "model-00001-of-00002.safetensors": {
+          "size": 4220320824,
+          "sha256": "a4cd1f1a04d90b757dc7f7dd26254e69a013b19e80efe590a83c6a3bde8608d6"
+        },
+        "model-00002-of-00002.safetensors": {
+          "size": 478200688,
+          "sha256": "6e0b9d9e09e2e0238e7ef3cc8a484ab387e91b90f1900bedf88bc92d7929ccfc"
+        },
+        "model.safetensors.index.json": {
+          "size": 64821,
+          "sha256": "f994739fe38e5210b9e3e8ce6c6307315e2ceac3cb630e7b7414d69dce520f60"
+        },
+        "preprocessor_config.json": {
+          "size": 330,
+          "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+        },
+        "tokenizer_config.json": {
+          "size": 12487,
+          "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c"
+        },
+        "vocab.json": {
+          "size": 2776833,
+          "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+        }
+      }
+    },
+    "firered": {
+      "displayName": "FireRedASR-AED-L int8（中文/唱歌强项，免 PyTorch）",
+      "version": "2025-02-16-int8",
+      "runtime": "firered",
+      "license": "Apache-2.0",
+      "licenseUrl": "https://www.apache.org/licenses/LICENSE-2.0",
+      "repositories": {
+        "huggingface": "csukuangfj/sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16",
+        "modelscope": "csukuangfj/sherpa-onnx-fire-red-asr-large-zh_en-2025-02-16"
+      },
+      "files": {
+        "encoder.int8.onnx": {
+          "size": 1293430814,
+          "sha256": "e60cfef737a0ea324846a64eca8b9dae35898f353f4e34b62ad7e536e2d86add"
+        },
+        "decoder.int8.onnx": {
+          "size": 445469383,
+          "sha256": "c08b9d0297ed17ad84087085e27a4adedcc4e8b3ef14770369f1665681cc507d"
+        },
+        "tokens.txt": {
+          "size": 71448,
+          "sha256": "6907215aeb034f6926b26bf8abfd650f756781622480a2342ec1f29b2072cafe"
+        }
       }
     },
     "aligner": {
@@ -102,14 +216,38 @@
         "modelscope": "Qwen/Qwen3-ForcedAligner-0.6B"
       },
       "files": {
-        "chat_template.json": {"size": 1161, "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"},
-        "config.json": {"size": 5982, "sha256": "d616c65d46c4b90bdc651b0a0963ea932732241140f337f9bb6b0335a9c8ef09"},
-        "generation_config.json": {"size": 115, "sha256": "948d089b23bca1d214e768d59c4438365665f52ec6d33678f4062206b3fbbb8c"},
-        "merges.txt": {"size": 1671853, "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"},
-        "model.safetensors": {"size": 1835544544, "sha256": "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7"},
-        "preprocessor_config.json": {"size": 330, "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"},
-        "tokenizer_config.json": {"size": 12666, "sha256": "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c"},
-        "vocab.json": {"size": 2776833, "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"}
+        "chat_template.json": {
+          "size": 1161,
+          "sha256": "75a8cfca24f00de72d796fbfed6858fc9614ef3dabd8696684cc3bc03a9c58ff"
+        },
+        "config.json": {
+          "size": 5982,
+          "sha256": "d616c65d46c4b90bdc651b0a0963ea932732241140f337f9bb6b0335a9c8ef09"
+        },
+        "generation_config.json": {
+          "size": 115,
+          "sha256": "948d089b23bca1d214e768d59c4438365665f52ec6d33678f4062206b3fbbb8c"
+        },
+        "merges.txt": {
+          "size": 1671853,
+          "sha256": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5"
+        },
+        "model.safetensors": {
+          "size": 1835544544,
+          "sha256": "47831d0e82f96b20e9034dba01a075ee06436654719f6a68289e49f1b65ce0e7"
+        },
+        "preprocessor_config.json": {
+          "size": 330,
+          "sha256": "45e120a4eda2c20c5d7f2ea9354e63536bf35e27aa573fb7cdf78017b378770d"
+        },
+        "tokenizer_config.json": {
+          "size": 12666,
+          "sha256": "3ab80063f8511deb9566e6ad438d17b7a6277fcffd52d92854112f19d36bd81c"
+        },
+        "vocab.json": {
+          "size": 2776833,
+          "sha256": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+        }
       }
     }
   }

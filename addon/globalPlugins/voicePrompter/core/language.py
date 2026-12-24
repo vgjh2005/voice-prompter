@@ -1,47 +1,30 @@
-"""多语种与可扩展语言包自动识别投票锁、免手操作语音指令解析器。
+"""多语种切换状态与可自定义直播免手语音命令解析器。
 
 设计原则：
-1. 默认内置普通话（zh）与粤语（yue），两者默认均允许混读/混唱英语（遇到英文片段不破坏原有语言锁）；
-2. 自动兼容用户通过 LanguagePackRegistry 新增的任意扩展语言及其自定义语音切换指令；
-3. 跟随中只响应带明确前缀的控制短指令，避免误把正文歌词当指令。
+1. 去掉自动语言锁定检测：自动模式始终保持 auto，不中途自动锁定打断双语/多语种切换；手动选择后才指定语言；
+2. 支持用户自定义每条语音命令的多个触发关键字、全局防误触唤醒前缀与总开关，适配直播快节奏场景；
+3. 自动兼容用户通过 LanguagePackRegistry 新增的任意扩展语言（“切换到 X 语”）。
 """
 from __future__ import annotations
 
 import re
 
+from ..config import DEFAULT_VOICE_COMMANDS
 from .document import normalize_text
 from .language_packs import get_registry
 
 _CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
-
-_BASE_LANG_COMMANDS = {
-    "zh": {"切换普通话", "普通话模式", "改用普通话", "用普通话", "说普通话", "强制普通话"},
-    "yue": {"切换粤语", "粤语模式", "改用粤语", "用粤语", "讲粤语", "广东话模式", "切换广东话", "强制粤语"},
-    "auto": {"自动语言", "恢复自动语言", "自动识别语言", "语言自动"},
-    "status": {"当前语言", "现在是什么语言", "语言状态"},
-}
-
-_HANDSFREE_COMMANDS = {
-    "pause": {"暂停提词", "暂停跟随", "提词暂停"},
-    "resume": {"继续提词", "恢复跟随", "继续跟随"},
-    "stop": {"停止提词", "停止跟随", "结束提词"},
-    "search_sing": {"唱一句找歌词", "听歌找歌词", "帮我找歌词", "自动找歌词", "唱一句搜歌"},
-    "repeat_current": {"重报当前句", "再念一遍"},
-}
-
-_SEARCH_PREFIX = re.compile(r"^(?:搜歌|搜索歌词|找歌词|找一下|我要唱)(.+)$")
 _PICK_CANDIDATE = re.compile(r"^(?:选|选择)?第?([一二两三四五1-5])(?:个|首)?$")
 
 
 class LanguageTracker:
-    """自动语言投票与手动锁（支持内置普通话/粤语及任意用户扩展语言，国语/粤语默认容忍英语混入）。"""
+    """简洁的语言模式容器（已移除自动语言锁定检测：自动模式始终保持 auto，仅手动切换才固定语种）。"""
 
     def __init__(self, initial_mode: str = "auto", registry=None):
         self._registry = registry
         self.mode = "auto"
         self.language = "zh"
         self.locked = False
-        self._votes: list[str] = []
         if initial_mode and initial_mode != "auto":
             self.set_manual(initial_mode)
 
@@ -58,42 +41,45 @@ class LanguageTracker:
         self.mode = code
         self.language = code
         self.locked = True
-        self._votes.clear()
 
     def set_auto(self) -> None:
         self.mode = "auto"
         self.locked = False
-        self._votes.clear()
 
     def observe(self, detected: str) -> bool:
-        """连续两票（或三票中两票）一致即锁定语言；返回是否刚刚发生锁定。
-
-        关键保护：当系统仅启用默认普通话/粤语（未安装独立 `en` 扩展包）时，
-        检测到 `"en"` 视为国语/粤语允许的混英片段，不触发语言切换或污染投票！
-        """
-        code = (detected or "").strip().lower()
-        if self.locked or not code or code == "unknown":
-            return False
-        valid = self._valid_codes()
-        if code not in valid:
-            return False
-        # 如果用户当前没有专门安装英语包，或刚刚在国语/粤语中混入一句英文，跳过英语投票避免打断中粤锁定
-        if code == "en" and "en" not in valid:
-            return False
-        self._votes.append(code)
-        if len(self._votes) > 3:
-            self._votes = self._votes[-3:]
-        if self._votes.count(code) >= 2:
-            self.language = code
-            self.locked = True
-            return True
+        """已移除自动锁定语言检测：始终返回 False，不再自动锁定语种。"""
+        _ = detected
         return False
 
     def status(self) -> str:
-        name = self._reg().display_name(self.language)
         if self.mode == "auto":
-            return f"自动识别（已锁定{name}）" if self.locked else f"自动识别（当前倾向{name}）"
-        return f"手动{name}"
+            return "自动识别"
+        return self._reg().display_name(self.language)
+
+
+def _match_command_phrase(norm: str, phrase_norm: str, prefix_norm: str) -> bool:
+    if not phrase_norm:
+        return False
+    target = f"{prefix_norm}{phrase_norm}" if prefix_norm else phrase_norm
+    if norm == target:
+        return True
+    # 如果用户设置了专属防误触前缀（如“小提”），允许在句尾连读说出“...小提下一句”也能立即触发
+    if prefix_norm and len(target) >= 3 and norm.endswith(target):
+        return True
+    return False
+
+
+def _match_search_prefix(norm: str, phrase_norm: str, prefix_norm: str) -> str:
+    if not phrase_norm:
+        return ""
+    target = f"{prefix_norm}{phrase_norm}" if prefix_norm else phrase_norm
+    if norm.startswith(target):
+        return norm[len(target):].strip()
+    if prefix_norm and len(target) >= 3:
+        pos = norm.find(target)
+        if pos >= 0:
+            return norm[pos + len(target):].strip()
+    return ""
 
 
 def parse_voice_command(
@@ -102,13 +88,25 @@ def parse_voice_command(
     following: bool = False,
     has_candidates: bool = False,
     registry=None,
+    commands: dict[str, list[str]] | None = None,
+    prefix: str = "",
+    enabled: bool = True,
+    allow_while_following: bool = True,
 ) -> tuple[str, str] | None:
-    """解析语音指令，返回 (category, value) 或 None。"""
+    """解析语音命令，返回 (category, value) 或 None。
+
+    支持：
+    - 候选选歌（第 1~5 个 / 取消）；
+    - 自定义关键字触发：上一句、下一句、再读一遍、从头开始、搜索歌曲（前缀+歌名/歌词）、
+      哼唱识别、切换到国语/粤语/自动/任意扩展语言、暂停/继续/停止/提前听下一句/切换模式；
+    - 可选全局防误触前缀（如“小提”）：填写后必须念“前缀+关键字”才执行。
+    """
     norm = normalize_text(text)
-    if not norm or len(norm) > 18:
+    if not norm:
         return None
 
-    if has_candidates:
+    # 候选歌单确认在选歌期间始终优先有效
+    if has_candidates and len(norm) <= 12:
         if norm in {"取消", "算了", "不用了", "退出选歌"}:
             return ("pick_candidate", "cancel")
         pick = _PICK_CANDIDATE.match(norm)
@@ -117,22 +115,67 @@ def parse_voice_command(
             if number is not None:
                 return ("pick_candidate", str(number))
 
-    for lang_val, phrases in _BASE_LANG_COMMANDS.items():
-        if norm in phrases:
-            return ("language", lang_val)
+    if not enabled:
+        return None
+    if following and not allow_while_following:
+        return None
 
+    prefix_norm = normalize_text(prefix)
     reg = registry if registry is not None else get_registry()
+    cmd_map: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_VOICE_COMMANDS.items()}
     for pack in reg.custom_packs():
-        for phrase in pack.switch_commands:
-            if norm == normalize_text(phrase):
-                return ("language", pack.code)
+        key = f"lang_{pack.code}"
+        if pack.switch_commands:
+            cmd_map[key] = list(pack.switch_commands)
+        else:
+            cmd_map[key] = [f"切换到{pack.display_name}", f"切换{pack.display_name}"]
+    if commands is not None:
+        for k, v in commands.items():
+            cmd_map[k] = list(v or [])
 
-    for ctrl_val, phrases in _HANDSFREE_COMMANDS.items():
-        if norm in phrases:
-            return ("control", ctrl_val)
+    # 1. 搜索歌曲前缀命令（可较长，因为后面紧跟歌名或歌词，允许最多 32 字符）
+    if len(norm) <= 32:
+        for phrase in cmd_map.get("search_song", ()):
+            p_norm = normalize_text(phrase)
+            query = _match_search_prefix(norm, p_norm, prefix_norm)
+            if query:
+                # 若跟随中且用户未设前缀，要求查询词 >= 2 字以防误触；其余情况 >= 1 字即可
+                min_q = 2 if (following and not prefix_norm) else 1
+                if len(query) >= min_q:
+                    return ("search_query", query)
 
-    if not following:
-        match = _SEARCH_PREFIX.match(norm)
-        if match and len(match.group(1)) >= 2:
-            return ("search_query", match.group(1))
+    if len(norm) > 22:
+        return None
+
+    # 2. 语言切换命令（国语 / 粤语 / 自动 / 任意扩展语言 X）
+    for key, phrases in cmd_map.items():
+        if not key.startswith("lang_"):
+            continue
+        lang_code = key[5:]
+        for phrase in phrases:
+            if _match_command_phrase(norm, normalize_text(phrase), prefix_norm):
+                return ("language", lang_code)
+
+    # 兼容状态查询
+    if not prefix_norm and norm in {"当前语言", "现在是什么语言", "语言状态"}:
+        return ("language", "status")
+
+    # 3. 核心控制命令（上一句/下一句/再读一遍/从头开始/哼唱识别/暂停/继续/停止/提前听下一句/切换模式）
+    control_keys = (
+        "prev_sentence",
+        "next_sentence",
+        "repeat_current",
+        "restart_document",
+        "sing_search",
+        "repeat_next",
+        "pause",
+        "resume",
+        "stop",
+        "cycle_mode",
+    )
+    for ctrl_key in control_keys:
+        for phrase in cmd_map.get(ctrl_key, ()):
+            if _match_command_phrase(norm, normalize_text(phrase), prefix_norm):
+                return ("control", ctrl_key)
+
     return None

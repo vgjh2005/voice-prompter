@@ -57,6 +57,7 @@ class SidecarServer:
         self._asr_lock = threading.Lock()
         self._stream = None
         self._buffer = None
+        self._buffer_samples_written = 0
         self._buffer_lock = threading.Lock()
         self._dedup = TextDeduplicator()
         self._vad = None
@@ -116,12 +117,23 @@ class SidecarServer:
     def _on_smtc_update(self, payload: dict) -> None:
         self.writer.send("mediaTimeline", session=self._session_id, **payload)
 
-    def _ensure_asr(self, tier_req: str, model_dir: str):
+    def _unload_asr(self) -> None:
+        with self._asr_lock:
+            if self._asr is not None:
+                try:
+                    self._asr.close()
+                except Exception:
+                    pass
+                self._asr = None
+                self._asr_key = None
+
+    def _ensure_asr(self, tier_req: str, model_dir: str, compute_device: str = "auto"):
         # 严格串行化模型加载，防止两次快速触发并发调用 accelerate.dispatch_model 引发 meta tensor 崩溃！
         with self._asr_lock:
             store = ModelStore(model_dir or DEFAULT_MODEL_DIR)
             chosen_tier, path = store.choose_tier(tier_req or "auto")
-            key = (chosen_tier, str(path))
+            dev = str(compute_device or "auto").strip().lower()
+            key = (chosen_tier, str(path), dev)
             if self._asr is not None and self._asr_key == key:
                 return chosen_tier, self._asr
             if self._asr is not None:
@@ -131,7 +143,13 @@ class SidecarServer:
                     pass
                 self._asr = None
                 self._asr_key = None
-            engine = create_asr(chosen_tier, path, threads=(self._cpu_threads or None))
+            engine = create_asr(
+                chosen_tier,
+                path,
+                threads=(self._cpu_threads or None),
+                compute_device=dev,
+                model_dir=store.root,
+            )
             engine.warmup()
             self._asr = engine
             self._asr_key = key
@@ -178,7 +196,11 @@ class SidecarServer:
                 "state", session=session_id,
                 following=True, paused=False, microphone="loading", tier=self._actual_tier,
             )
-            chosen_tier, _engine = self._ensure_asr(cfg.get("tier", "auto"), cfg.get("modelDirectory", DEFAULT_MODEL_DIR))
+            chosen_tier, _engine = self._ensure_asr(
+                cfg.get("tier", "auto"),
+                cfg.get("modelDirectory", DEFAULT_MODEL_DIR),
+                cfg.get("computeDevice", "auto"),
+            )
             if self._shutdown.is_set() or session_id != self._session_id:
                 return
             self._language = cfg.get("language", "auto")
@@ -196,6 +218,7 @@ class SidecarServer:
             vad.reset()
             with self._buffer_lock:
                 self._buffer = np.zeros(0, dtype=np.float32)
+                self._buffer_samples_written = 0
 
             def on_chunk(pcm) -> None:
                 max_samples = int(SAMPLE_RATE * WINDOW_SECONDS)
@@ -204,6 +227,7 @@ class SidecarServer:
                     if merged.size > max_samples:
                         merged = merged[-max_samples:]
                     self._buffer = merged
+                    self._buffer_samples_written += int(pcm.size)
 
             backend = cfg.get("audioBackend", "wasapi")
             device = cfg.get("asioDevice" if backend == "asio" else "wasapiDevice", "") or cfg.get("device", "")
@@ -231,39 +255,59 @@ class SidecarServer:
             self.writer.send("error", session=session_id, code=code, fatal=True, message=str(exc))
 
     def _recognize_loop(self, session_id: int) -> None:
-        from sidecar.vad import normalize_gain_for_asr
-        min_samples = int(SAMPLE_RATE * 0.55)
+        from sidecar.vad import normalize_gain_for_asr, trim_leading_silence_for_streaming
+        min_samples = int(SAMPLE_RATE * 0.35)
+        min_new_samples = int(SAMPLE_RATE * 0.10)
         vad = self._get_vad()
-        sleep_step = STEP_SECONDS
+        last_written = 0
+        next_deadline = time.monotonic() + STEP_SECONDS
         while not self._worker_stop.is_set() and not self._shutdown.is_set() and session_id == self._session_id:
-            time.sleep(sleep_step)
+            wait_s = next_deadline - time.monotonic()
+            if wait_s > 0:
+                if self._worker_stop.wait(wait_s):
+                    break
             if self._worker_stop.is_set() or session_id != self._session_id:
                 break
             with self._buffer_lock:
                 if self._buffer is None or self._buffer.size < min_samples:
+                    next_deadline = time.monotonic() + 0.08
+                    continue
+                written = self._buffer_samples_written
+                if written - last_written < min_new_samples:
+                    next_deadline = time.monotonic() + 0.06
                     continue
                 window = self._buffer.copy()
-            if not vad.is_voice_active(window[-int(SAMPLE_RATE * 0.8):]):
-                sleep_step = STEP_SECONDS
+                last_written = written
+            if not vad.is_voice_active(window[-int(SAMPLE_RATE * 0.45):]):
+                next_deadline = time.monotonic() + 0.12
                 continue
             asr = self._asr
             if asr is None:
                 break
             ctx = self._context_text if self._context_biasing else ""
+            active_window = trim_leading_silence_for_streaming(window, sample_rate=SAMPLE_RATE, min_keep_seconds=0.65)
             t0 = time.monotonic()
             try:
                 result = asr.transcribe(
-                    normalize_gain_for_asr(window),
+                    normalize_gain_for_asr(active_window),
                     language=self._language,
                     context=ctx,
                     language_profiles=self._language_profiles,
                 )
             except Exception as exc:
                 self.writer.send("error", session=session_id, code="asr", fatal=False, message=f"识别异常：{exc}")
+                next_deadline = time.monotonic() + STEP_SECONDS
                 continue
             elapsed = time.monotonic() - t0
-            # 当弱 CPU 跑 FireRedASR 单次推理耗时超过基础步进时，平滑放宽下一次等待避免 CPU 长期满载积压。
-            sleep_step = min(1.0, max(STEP_SECONDS, elapsed * 0.45)) if elapsed > STEP_SECONDS else STEP_SECONDS
+            # 基于截止时间的极速节奏调度：SenseVoice (~0.1s) 跑 ~5.5 次/秒，Qwen GPU (~0.3s) 跑 ~3 次/秒，
+            # FireRed CPU 自适应留出冷却余量避免 CPU 长期满载积压。
+            if self._actual_tier == "low":
+                target_step = STEP_SECONDS
+            elif self._actual_tier == "firered":
+                target_step = min(1.0, max(0.35, elapsed * 1.25))
+            else:
+                target_step = max(0.30, elapsed + 0.04)
+            next_deadline = max(time.monotonic() + 0.04, t0 + target_step)
             if self._filter_non_speech and is_non_speech_hallucination(result):
                 continue
             if not result.text:
@@ -297,7 +341,11 @@ class SidecarServer:
                 import numpy as np
                 from sidecar.audio import open_capture_stream
                 self.writer.send("inputTestStage", request_id=request_id, stage="loading", message="正在准备识别引擎…")
-                self._ensure_asr(cfg.get("tier", "auto"), cfg.get("modelDirectory", DEFAULT_MODEL_DIR))
+                self._ensure_asr(
+                    cfg.get("tier", "auto"),
+                    cfg.get("modelDirectory", DEFAULT_MODEL_DIR),
+                    cfg.get("computeDevice", "auto"),
+                )
                 if not self._test_active:
                     return
                 backend = cfg.get("audioBackend", "wasapi")
@@ -394,7 +442,7 @@ class SidecarServer:
                     else "正在准备识别模型…"
                 )
                 self.writer.send("singSearchStage", request_id=request_id, stage="loading", message=load_msg, slow=bool(need_cold and tier_req in {"high", "medium", "auto"}))
-                self._ensure_asr(tier_req, cfg.get("modelDirectory", DEFAULT_MODEL_DIR))
+                self._ensure_asr(tier_req, cfg.get("modelDirectory", DEFAULT_MODEL_DIR), cfg.get("computeDevice", "auto"))
                 if not self._sing_active:
                     return
                 backend = cfg.get("audioBackend", "wasapi")
@@ -617,6 +665,39 @@ class SidecarServer:
 
         if action == "stopSingSearch":
             self._stop_sing_search(run_asr=bool(cmd.get("submit", True)), request_id=req_id)
+            return True
+
+        if action == "preloadModel":
+            cfg = cmd.get("config") or {}
+            def work():
+                try:
+                    if self._following or self._sing_active or self._test_active or self._shutdown.is_set():
+                        return
+                    tier_req = str(cfg.get("tier", "auto") or "auto")
+                    model_dir = str(cfg.get("modelDirectory") or DEFAULT_MODEL_DIR)
+                    self._model_dir = model_dir
+                    if cfg.get("vadMode"):
+                        self._vad_mode = str(cfg["vadMode"])
+                    t0 = time.monotonic()
+                    chosen_tier, _engine = self._ensure_asr(tier_req, model_dir, str(cfg.get("computeDevice") or "auto"))
+                    self._get_vad(force_recreate=False)
+                    self.writer.send(
+                        "modelPreloaded",
+                        request_id=req_id,
+                        ok=True,
+                        tier=chosen_tier,
+                        seconds=round(time.monotonic() - t0, 2),
+                    )
+                except Exception as exc:
+                    self.writer.send("modelPreloaded", request_id=req_id, ok=False, message=str(exc))
+            threading.Thread(target=work, name="SidecarPreload", daemon=True).start()
+            return True
+
+        if action == "unloadModel":
+            self._stop_input_test(run_asr=False)
+            self._stop_following(notify=False)
+            self._unload_asr()
+            self.writer.send("modelUnloaded", request_id=req_id, ok=True)
             return True
 
         if action == "start":
@@ -859,6 +940,7 @@ class SidecarServer:
                     prof_names = {
                         "base": "公共音频基础包（numpy/sounddevice/soxr）",
                         "sherpa": "ONNX 引擎（SenseVoice / FireRedASR）",
+                        "llama": "Vulkan/CPU 轻量推理引擎（llama.cpp，免 PyTorch）",
                         "qwen": "Qwen3-ASR 完整 CUDA 引擎",
                         "core": "轻量核心依赖",
                         "full": "完整 CUDA 依赖",
@@ -1090,10 +1172,15 @@ def main() -> int:
     if args.mode == "runtime-info":
         print(json.dumps(runtime_status(), ensure_ascii=False))
         return 0
-    # 若已安装 numpy，在主线程启动子线程前先预热，彻底规避 Windows 下后台线程首次由 torch._C 嵌套加载 numpy 引发的 DLL 死锁；
+    # 若已安装 numpy / scipy，在主线程启动子线程前先预热，彻底规避 Windows 下后台线程首次加载
+    # torch._C -> numpy._core._multiarray_umath 或 sklearn -> scipy.linalg._fblas (OpenBLAS) 引发的 DLL 死锁；
     # 0 依赖裸环境静默跳过，保持 0 依赖可启动。
     try:
         import numpy  # noqa: F401
+    except ImportError:
+        pass
+    try:
+        import scipy.linalg.blas  # noqa: F401
     except ImportError:
         pass
     writer = EventWriter(hijack_stdout=True)

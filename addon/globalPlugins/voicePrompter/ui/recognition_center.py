@@ -18,21 +18,25 @@ from gui import guiHelper, nvdaControls
 from .. import settings
 from ..config import DOWNLOAD_MIRROR_LABELS
 
-TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high", "aligner")
+TIER_ORDER = ("low", "medium_gguf", "high_gguf", "vad_neural", "medium", "high", "firered", "aligner")
 TIER_META = {
-    "low": ("轻量档 — SenseVoiceSmall Q8", "sensevoice", "CPU 可用，演讲/日常/音频事件过滤推荐"),
-    "firered": ("FireRedASR-AED-L int8", "firered", "中文/方言/带伴奏演唱字准率强项，免 PyTorch"),
+    "low": ("轻量档 — SenseVoiceSmall Q8", "sensevoice", "纯 CPU 开箱即用，演讲/日常/音频事件过滤推荐"),
+    "medium_gguf": ("轻量 GPU 档 — Qwen3-ASR 0.6B Q8_0 GGUF", "llama", "Vulkan/CPU 免 PyTorch，轻量高速，多语/唱歌均衡"),
+    "high_gguf": ("高精 GPU 档 — Qwen3-ASR 1.7B Q8_0 GGUF", "llama", "Vulkan/CPU 免 PyTorch，唱歌与强伴奏极高字准率强推"),
     "vad_neural": ("Silero VAD v5 神经网络人声检测", "sherpa", "仅 2.2 MB，强伴奏/弹唱防误触增强（可选）"),
-    "medium": ("平衡档 — Qwen3-ASR 0.6B", "qwen", "需 CUDA 完整依赖，多语/方言/唱歌均衡"),
-    "high": ("高精度档 — Qwen3-ASR 1.7B", "qwen", "需 CUDA 完整依赖，8GB 显存强推"),
+    "medium": ("平衡档（原精度）— Qwen3-ASR 0.6B", "qwen", "需 CUDA 完整 PyTorch 依赖，多语/方言/唱歌均衡"),
+    "high": ("高精度档（原精度）— Qwen3-ASR 1.7B", "qwen", "需 CUDA 完整 PyTorch 依赖，8GB 显存可用"),
+    "firered": ("FireRedASR-AED-L int8", "firered", "中文/方言/带伴奏演唱，免 PyTorch（CPU 较慢）"),
     "aligner": ("离线打轴 — Qwen3-ForcedAligner 0.6B", "qwen", "纯文本歌词+音频一键生成精准 LRC（可选）"),
 }
 TIER_SHORT = {
     "low": "轻量档",
-    "firered": "FireRedASR",
+    "medium_gguf": "Qwen3-0.6B GGUF",
+    "high_gguf": "Qwen3-1.7B GGUF",
     "vad_neural": "神经网络 VAD",
-    "medium": "平衡档",
-    "high": "高精度档",
+    "medium": "平衡档(原精度)",
+    "high": "高精度档(原精度)",
+    "firered": "FireRedASR",
     "aligner": "LRC 自动打轴",
 }
 _PCT_RE = re.compile(r"(\d{1,3})\s*%")
@@ -271,10 +275,10 @@ class RecognitionCenterDialog(wx.Dialog):
             return tiers
         gpu = self._runtime.get("gpu") or {}
         vram = float(gpu.get("vramGiB") or 0.0)
-        if gpu.get("cudaAvailable") and vram >= 7.0:
-            return ["high"]
-        if gpu.get("cudaAvailable") and vram >= 4.0:
-            return ["medium"]
+        if gpu.get("cudaAvailable") and vram >= 3.5:
+            return ["high_gguf"]
+        if gpu.get("cudaAvailable") and vram >= 1.5:
+            return ["medium_gguf"]
         return ["low"]
 
     def _on_apply_hw_recommend(self, _event) -> None:
@@ -301,14 +305,16 @@ class RecognitionCenterDialog(wx.Dialog):
             return
 
         needs_sherpa = any(TIER_META[t][1] in {"sensevoice", "firered", "sherpa"} for t in selected)
+        needs_llama = any(TIER_META[t][1] == "llama" for t in selected)
         needs_qwen = any(TIER_META[t][1] == "qwen" for t in selected)
 
         base_ok = bool(
             self._runtime.get("baseReady") or self._runtime.get("sherpaReady")
-            or self._runtime.get("coreReady")
+            or self._runtime.get("coreReady") or self._runtime.get("llamaReady")
             or self._runtime.get("qwenReady") or self._runtime.get("fullReady")
         )
         sherpa_ok = bool(self._runtime.get("sherpaReady") if "sherpaReady" in self._runtime else self._runtime.get("coreReady"))
+        llama_ok = bool(self._runtime.get("llamaReady"))
         qwen_ok = bool(self._runtime.get("qwenReady") if "qwenReady" in self._runtime else self._runtime.get("fullReady"))
 
         steps: list[str] = []
@@ -322,6 +328,9 @@ class RecognitionCenterDialog(wx.Dialog):
         if needs_sherpa and not sherpa_ok:
             steps.append("安装 ONNX 引擎（sherpa-onnx，约 21 MB）")
             est_rt_bytes += int(0.03 * (1024 ** 3))
+        if needs_llama and not llama_ok:
+            steps.append("安装 Vulkan/CPU 轻量引擎（llama.cpp，约 30 MB，免 PyTorch）")
+            est_rt_bytes += int(32 * (1024 ** 2))
         if needs_qwen and not qwen_ok:
             steps.append("高速下载并安装 Qwen3-ASR 完整 CUDA 引擎")
             est_rt_bytes += int(3.0 * (1024 ** 3))
@@ -516,6 +525,7 @@ class RecognitionCenterDialog(wx.Dialog):
             "sensevoice": "共用轻量核心依赖(sherpa-onnx)",
             "firered": "共用轻量核心依赖(sherpa-onnx)",
             "sherpa": "共用轻量核心依赖(sherpa-onnx)",
+            "llama": "轻量 Vulkan/CPU 引擎(llama.cpp，免 PyTorch)",
             "qwen": "完整 CUDA 依赖",
         }
         items = []

@@ -185,6 +185,8 @@ class VoiceHostClient:
         self._next_id = 0
         self._callbacks: dict[int, Callable[[bool, str, float], None]] = {}
         self._closed = False
+        self.last_finished: dict | None = None
+        self.last_error: str = ""
 
     @property
     def running(self) -> bool:
@@ -383,6 +385,7 @@ class VoiceHostClient:
                 elif kind == "finished":
                     req_id = msg.get("id")
                     dur = float(msg.get("duration", 0.0) or 0.0)
+                    self.last_finished = dict(msg)
                     with self._lock:
                         cb = self._callbacks.pop(req_id, None)
                     if cb:
@@ -390,6 +393,7 @@ class VoiceHostClient:
                 elif kind == "error":
                     req_id = msg.get("id")
                     err_msg = str(msg.get("message", "语音播放失败"))
+                    self.last_error = err_msg
                     if not self._ready.is_set():
                         self._ready_error = err_msg
                         self._ready.set()
@@ -495,6 +499,18 @@ class VoiceRouter:
             self._pool.clear()
         for client in clients:
             client.close()
+
+    def close_async(self) -> None:
+        """立即摘除旧宿主避免后续播报命中垂死管道，旧进程在后台安全关闭。"""
+        with self._lock:
+            clients = list(self._pool.values())
+            self._pool.clear()
+        if not clients:
+            return
+        def _cleanup():
+            for client in clients:
+                client.close()
+        threading.Thread(target=_cleanup, name="VP2VoiceClose", daemon=True).start()
 
     def describe(self, language: str) -> str:
         driver, voice_id = self._resolve_target(language)

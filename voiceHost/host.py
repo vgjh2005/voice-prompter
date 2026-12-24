@@ -110,6 +110,32 @@ class EarChannelState:
     def __init__(self, initial: str = "both"):
         self.channel = initial if initial in {"both", "left", "right"} else "both"
         self.hook_used = False
+        self.feed_bytes = 0
+        self.feed_nonzero = False
+
+
+def _extract_feed_bytes(data, size) -> bytes:
+    """兼容 NVDA 各驱动传入的 bytes / memoryview / ctypes 数组 / c_void_p 指针。"""
+    if data is None:
+        return b""
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        raw = bytes(data)
+        return raw[: int(size)] if (size is not None and int(size) >= 0) else raw
+    if isinstance(data, (ctypes.c_void_p, int)):
+        addr = data.value if isinstance(data, ctypes.c_void_p) else int(data)
+        if not addr or not size or int(size) <= 0:
+            return b""
+        return ctypes.string_at(addr, int(size))
+    if isinstance(data, ctypes._Pointer):
+        if not data or not size or int(size) <= 0:
+            return b""
+        return ctypes.string_at(data, int(size))
+    try:
+        mv = memoryview(data).cast("B")
+        return bytes(mv[: int(size)]) if (size is not None and int(size) >= 0) else bytes(mv)
+    except Exception:
+        raw = bytes(data)
+        return raw[: int(size)] if (size is not None and int(size) >= 0) else raw
 
 
 def install_nvwave_ear_hook(nvwave_mod, ear_state: EarChannelState) -> None:
@@ -130,24 +156,33 @@ def install_nvwave_ear_hook(nvwave_mod, ear_state: EarChannelState) -> None:
             self._vp2_upmixed = open_channels == 2 and self._vp2_src_channels == 1
             super().__init__(open_channels, samplesPerSec, bitsPerSample, *args, **kwargs)
 
-        def feed(self, data, *args, **kwargs):
-            if self._vp2_bits == 16 and data:
-                ear_state.hook_used = True
-                raw = bytes(data) if not isinstance(data, bytes) else data
-                ch = ear_state.channel
-                if ch in {"left", "right"}:
-                    data = route_pcm16_ear_channel(raw, self._vp2_src_channels, ch)
-                elif self._vp2_upmixed:
-                    # 源是单声道但播放器是双声道：both 模式复制到双耳
-                    usable = len(raw) - (len(raw) % 2)
-                    if usable > 0:
-                        mono = array.array("h")
-                        mono.frombytes(raw[:usable])
-                        stereo = array.array("h", [0]) * (len(mono) * 2)
-                        stereo[0::2] = mono
-                        stereo[1::2] = mono
-                        data = stereo.tobytes()
-            return super().feed(data, *args, **kwargs)
+        def feed(self, data, size=None, onDone=None):
+            if self._vp2_bits == 16 and data is not None and (size is None or int(size) > 0):
+                raw = _extract_feed_bytes(data, size)
+                if raw:
+                    ear_state.hook_used = True
+                    ear_state.feed_bytes += len(raw)
+                    if not ear_state.feed_nonzero and any(raw):
+                        ear_state.feed_nonzero = True
+                    ch = ear_state.channel
+                    if ch in {"left", "right"}:
+                        out_bytes = route_pcm16_ear_channel(raw, self._vp2_src_channels, ch)
+                    elif self._vp2_upmixed:
+                        # 源是单声道但播放器是双声道：both 模式复制到双耳
+                        usable = len(raw) - (len(raw) % 2)
+                        if usable > 0:
+                            mono = array.array("h")
+                            mono.frombytes(raw[:usable])
+                            stereo = array.array("h", [0]) * (len(mono) * 2)
+                            stereo[0::2] = mono
+                            stereo[1::2] = mono
+                            out_bytes = stereo.tobytes()
+                        else:
+                            out_bytes = raw
+                    else:
+                        out_bytes = raw
+                    return super().feed(out_bytes, len(out_bytes), onDone)
+            return super().feed(data, size, onDone)
 
     nvwave_mod.WavePlayer = RoutedWavePlayer
 
@@ -155,13 +190,14 @@ def install_nvwave_ear_hook(nvwave_mod, ear_state: EarChannelState) -> None:
 class Runtime:
     """加载 NVDA 自身语音模块与第三方语音插件所需的最小无界面环境。"""
 
-    def __init__(self, app_dir, addons_dir, language, output_device, config_dir, lib_dir="", ear_channel="both"):
+    def __init__(self, app_dir, addons_dir, language, output_device, config_dir, lib_dir="", ear_channel="both", driver_name=""):
         self.app_dir = app_dir
         self.addons_dir = addons_dir
         self.language = language or "en"
         self.output_device = output_device or "default"
         self.config_dir = config_dir
         self.lib_dir = lib_dir
+        self.driver_name = driver_name or ""
         self.ear_state = EarChannelState(ear_channel)
         self._native_log_callback = None
         self._addon_infos = []
@@ -222,6 +258,8 @@ class Runtime:
 
         speech = types.ModuleType("speech")
         speech.__path__ = [os.path.join(library_zip, "speech")]
+        speech.CHUNK_SEPARATOR = "  "
+        speech.cancelSpeech = lambda: None
         sys.modules["speech"] = speech
 
         self._install_stubs()
@@ -255,6 +293,16 @@ class Runtime:
                 pass
             self._import_comtypes_from_lib()
 
+        if self.lib_dir and self.driver_name == "sapi5":
+            # 先按 32 位生成并缓存 comtypes.gen 中的 SpeechLib（24 字节 32 位 SPEVENT），
+            # 再追加 NVDA 公共 comInterfaces 搜索路径供 Accessibility/stdole 等通用接口使用。
+            try:
+                comtypes_client = importlib.import_module("comtypes.client")
+                sys.modules["comInterfaces.SpeechLib"] = comtypes_client.GetModule(
+                    r"c:\windows\system32\speech\common\sapi.dll",
+                )
+            except Exception:
+                pass
         try:
             import monkeyPatches.comtypesMonkeyPatches as comtypes_patches
             comtypes_patches.appendComInterfacesToGenSearchPath()
@@ -399,6 +447,39 @@ class Runtime:
         nvda_helper.getHelperLocalWin10Dll = get_helper_local_win10_dll
         sys.modules["NVDAHelper"] = nvda_helper
 
+        # 为 nvwave._scheduleIdleCheck 提供无 wx 依赖的 core.callLater 桩，避免 32 位 sapi5 触发 import wx 崩溃。
+        core_mod = types.ModuleType("core")
+
+        class NVDANotInitializedError(Exception):
+            pass
+
+        class _CallLaterHandle:
+            def __init__(self, delay_ms, fn, args, kwargs):
+                self._timer = threading.Timer(max(0.0, float(delay_ms) / 1000.0), self._run)
+                self._timer.daemon = True
+                self._fn = fn
+                self._args = args
+                self._kwargs = kwargs
+                self._timer.start()
+
+            def _run(self):
+                try:
+                    self._fn(*self._args, **self._kwargs)
+                except Exception as error:
+                    print(f"voice host callLater error: {error!r}", file=sys.stderr)
+
+            def Stop(self):
+                try:
+                    self._timer.cancel()
+                except Exception:
+                    pass
+
+            stop = Stop
+
+        core_mod.NVDANotInitializedError = NVDANotInitializedError
+        core_mod.callLater = lambda delay, fn, *a, **kw: _CallLaterHandle(delay, fn, a, kw)
+        sys.modules["core"] = core_mod
+
     def initialize_native_helper(self):
         if self._native_log_callback is not None:
             return
@@ -460,6 +541,7 @@ class VoiceHost:
         self.instance = None
         self._state_lock = threading.Lock()
         self.active_id = None
+        self._draining = False
         self._active_started = 0.0
         self.voices = []
         self._started = time.monotonic()
@@ -472,23 +554,44 @@ class VoiceHost:
         self.protocol.send(msg)
 
     def _on_index_reached(self, synth=None, index=None):
+        if self.driver_name == "sapi5" and getattr(self.instance, "player", None) is not None:
+            # SAPI5 WASAPI 模式下 Bookmark 先于 sonicStream.flush() 和 player.idle() 触发；
+            # 交由 _on_done 在排空播放器后再发送 finished，避免截断结尾 0.5 秒语音。
+            return
         with self._state_lock:
             if synth is not self.instance or self.active_id is None or index != self.active_id:
                 return
             req_id, self.active_id = self.active_id, None
             elapsed = round(max(0.0, time.monotonic() - self._active_started), 3)
-        self._send("finished", id=req_id, duration=elapsed)
+            pcm_bytes = self.runtime.ear_state.feed_bytes
+            pcm_nonzero = self.runtime.ear_state.feed_nonzero
+        self._send("finished", id=req_id, duration=elapsed, pcmBytes=pcm_bytes, pcmNonZero=pcm_nonzero)
 
     def _on_done(self, synth=None):
+        if synth is not self.instance:
+            return
+        if self.driver_name == "sapi5" and not getattr(self.instance, "_isCancelling", False):
+            player = getattr(self.instance, "player", None)
+            if player is not None:
+                # 在锁外等待 WASAPI 硬件缓冲彻底排空，且可被 cancel()->player.stop() 毫秒级打断。
+                try:
+                    player.idle()
+                except Exception:
+                    pass
         with self._state_lock:
-            if synth is not self.instance or self.active_id is None:
+            if synth is not self.instance:
+                return
+            self._draining = False
+            if self.active_id is None:
                 return
             last_idx = getattr(self.instance, "lastIndex", None)
             if last_idx != self.active_id and time.monotonic() - self._active_started < 0.05:
                 return
             req_id, self.active_id = self.active_id, None
             elapsed = round(max(0.0, time.monotonic() - self._active_started), 3)
-        self._send("finished", id=req_id, duration=elapsed)
+            pcm_bytes = self.runtime.ear_state.feed_bytes
+            pcm_nonzero = self.runtime.ear_state.feed_nonzero
+        self._send("finished", id=req_id, duration=elapsed, pcmBytes=pcm_bytes, pcmNonZero=pcm_nonzero)
 
     def start(self):
         runtime = self.runtime
@@ -596,17 +699,26 @@ class VoiceHost:
         req_id = request.get("id")
         text = str(request.get("text") or "").strip()
         if not text:
-            self._send("finished", id=req_id, duration=0.0)
+            self._send("finished", id=req_id, duration=0.0, pcmBytes=0, pcmNonZero=False)
             return
         with self._state_lock:
-            if self.active_id is not None:
-                try:
-                    self.instance.cancel()
-                except Exception:
-                    pass
-                self.active_id = None
+            need_cancel = self.active_id is not None or self._draining
+            self.active_id = None
+            self._draining = False
+        if need_cancel:
+            # 绝不能在持有 _state_lock 时调用 instance.cancel()：
+            # Vocalizer 等驱动的 cancel() 会 join 后台发声线程，而该线程会同步回调 _on_done/_on_index_reached
+            # 尝试获取 _state_lock，导致 AB-BA 死锁、后续全部提词永久无声！
+            try:
+                self.instance.cancel()
+            except Exception:
+                pass
+        with self._state_lock:
             self.active_id = req_id
+            self._draining = True
             self._active_started = time.monotonic()
+            self.runtime.ear_state.feed_bytes = 0
+            self.runtime.ear_state.feed_nonzero = False
         try:
             applied, unsupported = self._apply_settings(request)
             self._send("started", id=req_id, applied=applied, unsupported=unsupported)
@@ -614,14 +726,24 @@ class VoiceHost:
                 with self._state_lock:
                     if self.active_id == req_id:
                         self.active_id = None
-                self._send("finished", id=req_id, duration=0.0)
+                    self._draining = False
+                self._send("finished", id=req_id, duration=0.0, pcmBytes=0, pcmNonZero=False)
                 return
-            sequence = [text, self.runtime.commands.IndexCommand(int(req_id))]
+            if self.driver_name == "sapi5":
+                # SAPI5 末尾追加 500ms 静默，确保 SonicStream 与 WASAPI 完整输出句尾不截断。
+                sequence = [
+                    text,
+                    self.runtime.commands.BreakCommand(500),
+                    self.runtime.commands.IndexCommand(int(req_id)),
+                ]
+            else:
+                sequence = [text, self.runtime.commands.IndexCommand(int(req_id))]
             self.instance.speak(sequence)
         except Exception as exc:
             with self._state_lock:
                 if self.active_id == req_id:
                     self.active_id = None
+                self._draining = False
             self._send("error", id=req_id, code="speak_failed", message=str(exc))
 
     def cancel(self, request):
@@ -629,6 +751,7 @@ class VoiceHost:
         with self._state_lock:
             prev_id = self.active_id
             self.active_id = None
+            self._draining = False
         try:
             # 即使 active_id 已为 None，仍必须调用 cancel() 清理硬件尾音缓冲。
             if self.instance is not None:
@@ -677,6 +800,7 @@ def main() -> int:
         config_dir=config_dir,
         lib_dir=args.lib_dir,
         ear_channel=args.ear_channel,
+        driver_name=args.driver,
     )
     host = None
     try:

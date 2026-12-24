@@ -412,6 +412,8 @@ def align_audio_to_lrc(
         import numpy  # noqa: F401  # 防止 Windows 上 torch._C 嵌套导入 numpy 死锁
     except ImportError:
         pass
+    from .asr import _install_lazy_nagisa_stub
+    _install_lazy_nagisa_stub()
     import torch
     from qwen_asr import Qwen3ForcedAligner
 

@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import re
 import threading
 import wx
@@ -14,13 +15,16 @@ from gui import guiHelper, nvdaControls
 from .. import settings
 from ..config import (
     BACKEND_LABELS,
+    DEFAULT_VOICE_COMMANDS,
     EAR_CHANNEL_LABELS,
     LANGUAGE_LABELS,
     LENGTH_LABELS,
     MODE_LABELS,
     PRESET_LABELS,
+    COMPUTE_DEVICE_LABELS,
     TIER_LABELS,
     TIMING_LABELS,
+    VOICE_COMMAND_LABELS,
 )
 from ..services.voice import available_synths, split_voice
 
@@ -59,6 +63,7 @@ MARGIN_VALUES = (0.2, 0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0)
 MIN_LA_VALUES = (0.8, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.5, 4.0)
 MAX_LA_VALUES = (2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
 INTERLUDE_VALUES = (4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0)
+STALL_WAIT_VALUES = (1.2, 1.5, 1.8, 2.0, 2.5, 3.0, 4.0)
 
 
 class SettingsDialog(wx.Dialog):
@@ -75,6 +80,8 @@ class SettingsDialog(wx.Dialog):
         self._synth_ids = [""] + [s.identifier for s in self._synths]
         self._synth_labels = ["（跟随当前 NVDA 语音接口）"] + [f"{s.label} ({s.identifier})" for s in self._synths]
         self._voice_cache: dict[str, list] = {}
+        self._driver_profiles: dict[str, dict] = settings.get_voice_driver_profiles()
+        self._vcmd_ctrls: dict[str, wx.TextCtrl] = {}
         self._wasapi_devices: list[dict] = []
         self._asio_drivers: list[dict] = []
         self._output_devices: list[dict] = [{"id": "default", "name": "跟随 NVDA 默认输出设备"}]
@@ -86,6 +93,7 @@ class SettingsDialog(wx.Dialog):
         self._build_singing_page()
         self._build_voice_page()
         self._build_audio_page()
+        self._build_voice_commands_page()
         main_sizer.Add(self.notebook, 1, wx.EXPAND | wx.ALL, 8)
 
         btn_row = wx.BoxSizer(wx.HORIZONTAL)
@@ -184,6 +192,13 @@ class SettingsDialog(wx.Dialog):
         self.clip_cb = helper.addItem(wx.CheckBox(page, label="开启剪贴板自动监视（非跟随时自动载入复制的新文本）(&B)"))
         self.clip_cb.SetValue(bool(settings.get("clipboardMonitor")))
 
+        self.stall_cb = helper.addItem(wx.CheckBox(page, label="句内忘词/卡壳自动提醒（当前句读到一半停住时，及时续报未读完部分）(&W)"))
+        self.stall_cb.SetValue(bool(settings.get("stallReminderEnabled")))
+
+        self.stall_wait_choice = self._add_float_choice(
+            helper, "忘词卡壳提醒等待时间：", STALL_WAIT_VALUES, settings.get("stallReminderSeconds"), 2.0,
+        )
+
         self.restore_cb = helper.addItem(wx.CheckBox(page, label="NVDA 启动时提示恢复上次文稿会话(&S)"))
         self.restore_cb.SetValue(bool(settings.get("restoreSession")))
 
@@ -218,7 +233,7 @@ class SettingsDialog(wx.Dialog):
         lyrics_browse = helper.addItem(wx.Button(page, label="浏览本地歌词曲库目录…"))
         lyrics_browse.Bind(wx.EVT_BUTTON, lambda _e: self._browse_dir(self.lyrics_dir_ctrl, "选择本地歌词曲库目录"))
 
-        self.smtc_cb = helper.addItem(wx.CheckBox(page, label="伴奏模式自动同步 Windows 当前播放媒体进度（网易云/QQ音乐/本地播放器）(&W)"))
+        self.smtc_cb = helper.addItem(wx.CheckBox(page, label="伴奏模式自动同步播放进度（支持 MPC-HC 原生追踪及网易云/QQ音乐等 SMTC 播放器）(&W)"))
         self.smtc_cb.SetValue(bool(settings.get("syncWithSystemMedia")))
 
         self.beep_cb = helper.addItem(wx.CheckBox(page, label="前奏或长间奏开唱前 1 秒播放柔和进唱提示音（遵循单耳输出设置）(&P)"))
@@ -326,6 +341,7 @@ class SettingsDialog(wx.Dialog):
         controls = {
             "lang": lang,
             "driver": driver_choice,
+            "current_driver": cur_driver,
             "voice": voice_choice,
             "voice_ids": [""],
             "pending_voice": cur_voice,
@@ -333,9 +349,51 @@ class SettingsDialog(wx.Dialog):
             "pitch": pitch_spin,
             "volume": vol_spin,
         }
-        driver_choice.Bind(wx.EVT_CHOICE, lambda _e, c=controls: self._load_voices_for_controls(c))
+        if cur_driver and settings.get_voice_driver_profile(cur_driver, lang=lang, profiles=self._driver_profiles) is None:
+            settings.set_voice_driver_profile_in_map(
+                self._driver_profiles,
+                cur_driver,
+                voice=cur_voice,
+                rate=int(rate),
+                pitch=int(pitch),
+                volume=int(volume),
+                lang=lang,
+            )
+        driver_choice.Bind(wx.EVT_CHOICE, lambda _e, c=controls: self._on_driver_changed(c))
         preview_btn.Bind(wx.EVT_BUTTON, lambda _e, c=controls: self._preview_voice(c))
         return controls
+
+    def _snapshot_driver_profile(self, controls: dict, driver_override: str | None = None) -> None:
+        drv = controls.get("current_driver", "") if driver_override is None else driver_override
+        if not drv:
+            return
+        sel_v = controls["voice"].GetSelection()
+        vid = controls["voice_ids"][sel_v] if 0 <= sel_v < len(controls["voice_ids"]) else controls.get("pending_voice", "")
+        settings.set_voice_driver_profile_in_map(
+            self._driver_profiles,
+            drv,
+            voice=vid,
+            rate=int(controls["rate"].GetValue()),
+            pitch=int(controls["pitch"].GetValue()),
+            volume=int(controls["volume"].GetValue()),
+            lang=controls["lang"],
+        )
+
+    def _on_driver_changed(self, controls: dict) -> None:
+        old_driver = controls.get("current_driver", "")
+        self._snapshot_driver_profile(controls, driver_override=old_driver)
+        sel = controls["driver"].GetSelection()
+        new_driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
+        controls["current_driver"] = new_driver
+        saved = settings.get_voice_driver_profile(new_driver, lang=controls["lang"], profiles=self._driver_profiles)
+        if saved:
+            controls["pending_voice"] = str(saved.get("voice") or "")
+            controls["rate"].SetValue(max(0, min(100, int(saved.get("rate", controls["rate"].GetValue())))))
+            controls["pitch"].SetValue(max(0, min(100, int(saved.get("pitch", controls["pitch"].GetValue())))))
+            controls["volume"].SetValue(max(0, min(100, int(saved.get("volume", controls["volume"].GetValue())))))
+        else:
+            controls["pending_voice"] = ""
+        self._load_voices_for_controls(controls)
 
     def _refresh_language_choices(self) -> None:
         if self._closed:
@@ -453,6 +511,11 @@ class SettingsDialog(wx.Dialog):
         self._tier_keys, tier_labels = _choice_keys(TIER_LABELS)
         self.tier_choice = self._add_choice(helper, "识别模型档位(&T)：", tier_labels, self._tier_keys, settings.get("tier"))
 
+        self._dev_keys, dev_labels = _choice_keys(COMPUTE_DEVICE_LABELS)
+        self.compute_device_choice = self._add_choice(
+            helper, "GGUF 推理设备(&D)：", dev_labels, self._dev_keys, settings.get("computeDevice"),
+        )
+
         self.context_bias_cb = helper.addItem(
             wx.CheckBox(page, label="启用文稿/歌词上下文偏置（Qwen3-ASR 推荐，大幅提升唱词与专有名词识别率）(&B)")
         )
@@ -475,6 +538,82 @@ class SettingsDialog(wx.Dialog):
         page.SetSizer(outer)
         self.notebook.AddPage(page, "音频与识别")
         self._sync_backend_controls()
+
+    # ---------- Page 5: 自定义语音命令（直播免手控制） ----------
+    def _build_voice_commands_page(self) -> None:
+        page = wx.ScrolledWindow(self.notebook, style=wx.VSCROLL)
+        page.SetScrollRate(0, 16)
+        helper = guiHelper.BoxSizerHelper(page, orientation=wx.VERTICAL)
+
+        self.vcmd_enable_cb = helper.addItem(
+            wx.CheckBox(page, label="启用语音识别关键字命令（说出自定义关键字直接翻句、搜歌、切语种等）(&V)")
+        )
+        self.vcmd_enable_cb.SetValue(bool(settings.get("voiceCommandsEnabled")))
+
+        self.vcmd_follow_cb = helper.addItem(
+            wx.CheckBox(page, label="允许在跟随或演唱过程中直接响应语音命令（直播推荐开启）(&F)")
+        )
+        self.vcmd_follow_cb.SetValue(bool(settings.get("voiceCommandsAllowWhileFollowing")))
+
+        self.vcmd_prefix_ctrl = helper.addLabeledControl(
+            "可选全局防误触前缀（留空则直接说关键字；填写如“小提”后必须说“小提+关键字”才执行）(&P)：",
+            wx.TextCtrl,
+            value=str(settings.get("voiceCommandPrefix") or ""),
+            size=(260, -1),
+        )
+        _set_a11y_name(self.vcmd_prefix_ctrl, "语音命令全局防误触前缀")
+
+        helper.addItem(
+            wx.StaticText(
+                page,
+                label="以下每条命令均可填入多个触发关键字（用中文或英文逗号分隔）；留空表示禁用该条语音命令：",
+            )
+        )
+
+        custom_packs = list(self._ctrl.language_packs.custom_packs())
+        effective = settings.get_effective_voice_commands(custom_packs)
+        self._vcmd_ctrls = {}
+        self._vcmd_defaults: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_VOICE_COMMANDS.items()}
+
+        for cmd_key, label in VOICE_COMMAND_LABELS:
+            phrases = effective.get(cmd_key, [])
+            ctrl = helper.addLabeledControl(
+                f"{label}：",
+                wx.TextCtrl,
+                value="，".join(phrases),
+                size=(420, -1),
+            )
+            _set_a11y_name(ctrl, f"语音命令 {label}")
+            self._vcmd_ctrls[cmd_key] = ctrl
+
+        for pack in custom_packs:
+            cmd_key = f"lang_{pack.code}"
+            default_cmds = list(pack.switch_commands) if pack.switch_commands else [f"切换到{pack.display_name}", f"切换{pack.display_name}"]
+            self._vcmd_defaults[cmd_key] = default_cmds
+            phrases = effective.get(cmd_key, default_cmds)
+            lbl = f"切换到{pack.display_name}（扩展语言 {pack.code}）"
+            ctrl = helper.addLabeledControl(
+                f"{lbl}：",
+                wx.TextCtrl,
+                value="，".join(phrases),
+                size=(420, -1),
+            )
+            _set_a11y_name(ctrl, f"语音命令 {lbl}")
+            self._vcmd_ctrls[cmd_key] = ctrl
+
+        reset_btn = helper.addItem(wx.Button(page, label="恢复默认语音命令关键字(&D)"))
+        reset_btn.Bind(wx.EVT_BUTTON, self._on_reset_voice_commands)
+
+        outer = wx.BoxSizer(wx.VERTICAL)
+        outer.Add(helper.sizer, 1, wx.EXPAND | wx.ALL, 12)
+        page.SetSizer(outer)
+        self.notebook.AddPage(page, "语音命令")
+
+    def _on_reset_voice_commands(self, _event) -> None:
+        self.vcmd_prefix_ctrl.SetValue("")
+        for key, ctrl in self._vcmd_ctrls.items():
+            ctrl.SetValue("，".join(self._vcmd_defaults.get(key, [])))
+        self._ctrl.announce("已恢复默认语音命令关键字，点击保存后生效")
 
     def _browse_dir(self, ctrl: wx.TextCtrl, title: str) -> None:
         start = ctrl.GetValue().strip() or ""
@@ -577,6 +716,13 @@ class SettingsDialog(wx.Dialog):
         asio_id = self._asio_drivers[asio_sel]["id"] if 0 <= asio_sel < len(self._asio_drivers) else settings.get("asioDevice")
         asio_ch = max(0, self.asio_channel_choice.GetSelection())
 
+        self._snapshot_driver_profile(self.zh_controls)
+        self._snapshot_driver_profile(self.yue_controls)
+        vcmd_map = {
+            key: settings.parse_keyword_string(ctrl.GetValue())
+            for key, ctrl in self._vcmd_ctrls.items()
+        }
+
         new_values = {
             "mode": self._pick_key(self.mode_choice, self._mode_keys, settings.get("mode")),
             "language": self._pick_key(self.lang_choice, self._lang_keys, settings.get("language")),
@@ -587,6 +733,8 @@ class SettingsDialog(wx.Dialog):
             "followSpeakingRate": self.rate_follow_cb.GetValue(),
             "commandLayerSticky": self.sticky_cb.GetValue(),
             "clipboardMonitor": self.clip_cb.GetValue(),
+            "stallReminderEnabled": self.stall_cb.GetValue(),
+            "stallReminderSeconds": self._pick_float(self.stall_wait_choice, STALL_WAIT_VALUES, settings.get("stallReminderSeconds")),
             "restoreSession": self.restore_cb.GetValue(),
             "lookaheadMarginSeconds": self._pick_float(self.margin_choice, MARGIN_VALUES, settings.get("lookaheadMarginSeconds")),
             "minLookaheadSeconds": self._pick_float(self.min_la_choice, MIN_LA_VALUES, settings.get("minLookaheadSeconds")),
@@ -609,6 +757,11 @@ class SettingsDialog(wx.Dialog):
             "promptVolumeYue": int(self.yue_controls["volume"].GetValue()),
             "promptOutputDevice": self._selected_output_device(),
             "promptEarChannel": self._pick_key(self.ear_choice, self._ear_keys, settings.get("promptEarChannel")),
+            "voiceDriverProfiles": json.dumps(self._driver_profiles, ensure_ascii=False, separators=(",", ":")),
+            "voiceCommandsEnabled": self.vcmd_enable_cb.GetValue(),
+            "voiceCommandPrefix": self.vcmd_prefix_ctrl.GetValue().strip(),
+            "voiceCommandsAllowWhileFollowing": self.vcmd_follow_cb.GetValue(),
+            "voiceCommands": json.dumps(vcmd_map, ensure_ascii=False, separators=(",", ":")),
             "audioBackend": self._pick_key(self.backend_choice, self._backend_keys, settings.get("audioBackend")),
             "wasapiDevice": wasapi_id,
             "asioDevice": asio_id,
@@ -617,6 +770,7 @@ class SettingsDialog(wx.Dialog):
             "contextBiasing": self.context_bias_cb.GetValue(),
             "filterNonSpeechEvents": self.event_filter_cb.GetValue(),
             "tier": self._pick_key(self.tier_choice, self._tier_keys, settings.get("tier")),
+            "computeDevice": self._pick_key(self.compute_device_choice, self._dev_keys, settings.get("computeDevice")),
         }
         try:
             self._ctrl.apply_settings(new_values)

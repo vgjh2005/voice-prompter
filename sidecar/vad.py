@@ -188,6 +188,32 @@ def normalize_gain_for_asr(pcm: np.ndarray) -> np.ndarray:
     return np.clip(arr * gain, -0.98, 0.98).astype(np.float32)
 
 
+def trim_leading_silence_for_streaming(pcm: np.ndarray, sample_rate: int = 16000, min_keep_seconds: float = 0.65) -> np.ndarray:
+    """流式识别窗口裁剪前导长静音（保留 0.15s 前置气口），大幅缩短编码器有效音频长度、降低单次推理耗时。"""
+    arr = np.asarray(pcm, dtype=np.float32).reshape(-1)
+    min_keep = int(sample_rate * min_keep_seconds)
+    if arr.size <= min_keep:
+        return arr
+    frame_len = max(160, int(sample_rate * 0.05))
+    n_frames = arr.size // frame_len
+    if n_frames < 8:
+        return arr
+    frames = arr[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    peak_rms = float(np.max(rms))
+    if peak_rms < 0.0015:
+        return arr[-min_keep:]
+    thr = max(0.0018, peak_rms * 0.14)
+    active = np.where(rms >= thr)[0]
+    if active.size == 0:
+        return arr[-min_keep:]
+    start_f = max(0, int(active[0]) - 3)  # 保留 150ms 前置气口防吃字
+    trimmed = arr[start_f * frame_len:]
+    if trimmed.size < min_keep:
+        return arr[-min_keep:]
+    return trimmed
+
+
 def prepare_singing_clip_for_asr(pcm: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
     """听唱整段音频预处理：零相移 75Hz 高通去直流/喷麦 + 裁剪前后长静音 + 自动增益归一化。"""
     arr = np.asarray(pcm, dtype=np.float32).reshape(-1)

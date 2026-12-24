@@ -144,7 +144,7 @@ class CommandLayerController:
                 if custom_packs else ""
             )
             self._ctrl.announce(
-                "命令层：空格开始或停止，P 暂停，N 下一句，B 上一句，C 重报当前句，X 重报下一句，"
+                "命令层：空格开始或停止，P 暂停，N 下一句，B 上一句，C 重报当前句，X 重报下一句，Home 或 0 从头开始，"
                 "J 数字跳句，R 朗读句编号，M 切换演讲/弹唱/伴奏模式，F 唱一句或哼唱找歌词，Q 打开搜歌与曲库，"
                 f"左中括号提词提前半秒，右中括号提词延后半秒，1 普通话，2 粤语，3 自动语言{ext_help}，E 切换双耳或单耳提词，"
                 "K 剪贴板监视，V 读剪贴板，O 打开文稿，I 捕获剪贴板，T 识别与模型中心，S 报告状态，G 设置，Escape 退出"
@@ -162,6 +162,8 @@ class CommandLayerController:
             "uparrow": self._ctrl.repeat_current,
             "x": self._ctrl.repeat_next,
             "downarrow": self._ctrl.repeat_next,
+            "home": self._ctrl.restart_document,
+            "0": self._ctrl.restart_document,
             "m": self._ctrl.cycle_mode,
             "f": self._ctrl.toggle_sing_search,
             "q": self._ctrl.open_song_search,

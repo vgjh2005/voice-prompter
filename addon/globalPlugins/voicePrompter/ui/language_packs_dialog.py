@@ -14,6 +14,7 @@ import threading
 import wx
 from gui import guiHelper, nvdaControls
 
+from .. import settings
 from ..core.language_packs import (
     LANGUAGE_TEMPLATES,
     LanguagePack,
@@ -93,6 +94,8 @@ class LanguagePackEditorDialog(wx.Dialog):
         self._synth_labels = ["（回退使用普通话默认提词语音）"] + [f"{s.label} ({s.identifier})" for s in self._synths]
         self._voice_ids: list[str] = [""]
         self._pending_voice = ""
+        self._driver_profiles: dict[str, dict] = settings.get_voice_driver_profiles()
+        self._current_driver = ""
         self._homophones_src = ""
         self._phonetic_src = ""
         self._template_homophones_text: str | None = None
@@ -179,7 +182,7 @@ class LanguagePackEditorDialog(wx.Dialog):
         _set_name(self.al_choice, "Qwen3-ForcedAligner 离线打轴映射")
 
         self.aliases_ctrl = helper.addLabeledControl(
-            "识别结果语种别名（逗号分隔，用于自动语言锁定）：",
+            "识别结果语种别名（逗号分隔，用于识别结果语种归一化）：",
             wx.TextCtrl,
             value=", ".join(existing.detected_aliases) if existing else "",
         )
@@ -219,11 +222,12 @@ class LanguagePackEditorDialog(wx.Dialog):
         v_helper = guiHelper.BoxSizerHelper(scroll, sizer=voice_box)
         cur_driver, cur_voice = split_voice(existing.voice_identifier if existing else "")
         self._pending_voice = cur_voice
+        self._current_driver = cur_driver
 
         self.driver_choice = v_helper.addLabeledControl("提词语音接口：", wx.Choice, choices=self._synth_labels)
         self.driver_choice.SetSelection(self._synth_ids.index(cur_driver) if cur_driver in self._synth_ids else 0)
         _set_name(self.driver_choice, "提词语音接口")
-        self.driver_choice.Bind(wx.EVT_CHOICE, lambda _e: self._load_voices())
+        self.driver_choice.Bind(wx.EVT_CHOICE, self._on_driver_changed)
 
         self.voice_choice = v_helper.addLabeledControl("提词音色：", wx.Choice, choices=["（默认或回退）"])
         self.voice_choice.SetSelection(0)
@@ -331,6 +335,39 @@ class LanguagePackEditorDialog(wx.Dialog):
                 self._phonetic_src = dlg.GetPath()
                 self.phon_ctrl.SetValue(self._phonetic_src)
 
+    def _snapshot_driver_profile(self, drv: str | None = None) -> None:
+        driver = self._current_driver if drv is None else drv
+        if not driver:
+            return
+        sel_v = self.voice_choice.GetSelection()
+        vid = self._voice_ids[sel_v] if 0 <= sel_v < len(self._voice_ids) else self._pending_voice
+        lang_code = self.code_ctrl.GetValue().strip().lower()
+        settings.set_voice_driver_profile_in_map(
+            self._driver_profiles,
+            driver,
+            voice=vid,
+            rate=int(self.rate_spin.GetValue()),
+            pitch=int(self.pitch_spin.GetValue()),
+            volume=int(self.vol_spin.GetValue()),
+            lang=lang_code,
+        )
+
+    def _on_driver_changed(self, _event) -> None:
+        self._snapshot_driver_profile(self._current_driver)
+        sel = self.driver_choice.GetSelection()
+        new_driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
+        self._current_driver = new_driver
+        lang_code = self.code_ctrl.GetValue().strip().lower()
+        saved = settings.get_voice_driver_profile(new_driver, lang=lang_code, profiles=self._driver_profiles)
+        if saved:
+            self._pending_voice = str(saved.get("voice") or "")
+            self.rate_spin.SetValue(max(0, min(100, int(saved.get("rate", self.rate_spin.GetValue())))))
+            self.pitch_spin.SetValue(max(0, min(100, int(saved.get("pitch", self.pitch_spin.GetValue())))))
+            self.vol_spin.SetValue(max(0, min(100, int(saved.get("volume", self.vol_spin.GetValue())))))
+        else:
+            self._pending_voice = ""
+        self._load_voices()
+
     def _load_voices(self) -> None:
         sel = self.driver_choice.GetSelection()
         driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
@@ -411,6 +448,8 @@ class LanguagePackEditorDialog(wx.Dialog):
             c.strip() for c in self.cmds_ctrl.GetValue().replace("，", ",").split(",") if c.strip()
         ) or (f"切换{display_name}", f"{display_name}模式")
 
+        self._snapshot_driver_profile()
+        settings.save_voice_driver_profiles(self._driver_profiles)
         thr = dict(self._existing.thresholds) if self._existing else {"similarity": 0.54, "advance": 0.61, "recover": 0.70}
         pack = LanguagePack(
             code=code,

@@ -21,6 +21,7 @@ import sys
 import threading
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Callable
 
@@ -43,23 +44,116 @@ CN_PYPI_HOST = "pypi.tuna.tsinghua.edu.cn"
 CUDA_TAG = "cu126"
 DEFAULT_WHEEL_CACHE = DEFAULT_DATA_ROOT / "wheel-cache"
 
-TIER_ORDER = ("low", "firered", "vad_neural", "medium", "high", "aligner")
+LLAMA_RELEASE_TAG = "b13681"
+LLAMA_VULKAN_ZIP = f"llama-{LLAMA_RELEASE_TAG}-bin-win-vulkan-x64.zip"
+LLAMA_VULKAN_URLS = (
+    (f"https://gh-proxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}/{LLAMA_VULKAN_ZIP}", True),
+    (f"https://mirror.ghproxy.com/https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}/{LLAMA_VULKAN_ZIP}", True),
+    (f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_RELEASE_TAG}/{LLAMA_VULKAN_ZIP}", False),
+)
+
+TIER_ORDER = ("low", "medium_gguf", "high_gguf", "vad_neural", "medium", "high", "firered", "aligner")
 TIER_RUNTIME_KIND = {
     "low": "sensevoice",
-    "firered": "firered",
+    "medium_gguf": "llama",
+    "high_gguf": "llama",
     "vad_neural": "sherpa",
     "medium": "qwen",
     "high": "qwen",
+    "firered": "firered",
     "aligner": "qwen",
 }
 TIER_DISPLAY_SHORT = {
     "low": "轻量档",
-    "firered": "FireRedASR",
+    "medium_gguf": "Qwen3-0.6B GGUF",
+    "high_gguf": "Qwen3-1.7B GGUF",
     "vad_neural": "神经网络 VAD",
-    "medium": "平衡档",
-    "high": "高精度档",
+    "medium": "平衡档(原精度)",
+    "high": "高精度档(原精度)",
+    "firered": "FireRedASR",
     "aligner": "LRC 自动打轴",
 }
+
+
+def find_llama_server(model_dir: str | Path | None = None) -> Path | None:
+    """按隔离优先顺序查找本机可用的 llama-server.exe（支持 Vulkan 与 CPU）。"""
+    candidates = [Path(sys.prefix) / "llama_vulkan" / "llama-server.exe"]
+    if model_dir:
+        candidates.append(Path(model_dir) / ".runtime" / "llama_vulkan" / "llama-server.exe")
+    candidates.append(DEFAULT_DATA_ROOT / "runtime" / "llama_vulkan" / "llama-server.exe")
+    for exe in candidates:
+        try:
+            if exe.is_file():
+                return exe
+        except OSError:
+            continue
+    return None
+
+
+def install_llama_vulkan(
+    on_status: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    *,
+    mirror: str = "cn_direct",
+    cache_dir: Path = DEFAULT_WHEEL_CACHE,
+) -> Path:
+    """下载并原子解压 llama.cpp Vulkan/CPU 轻量推理引擎（约 30 MB，与 sherpa/PyTorch 完全独立）。"""
+    existing = find_llama_server()
+    if existing is not None and existing.parent == (Path(sys.prefix) / "llama_vulkan"):
+        return existing
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = cache_dir / LLAMA_VULKAN_ZIP
+    urls = list(LLAMA_VULKAN_URLS)
+    if mirror == "official":
+        urls = [u for u in urls if not u[1]] + [u for u in urls if u[1]]
+
+    if not (zip_path.is_file() and zip_path.stat().st_size > 1_000_000):
+        last_err: Exception | None = None
+        for url, bypass_proxy in urls:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消下载 Vulkan 推理引擎")
+            try:
+                if on_status:
+                    on_status(f"正在下载 Vulkan/CPU 轻量引擎 {LLAMA_VULKAN_ZIP}…")
+                download_parallel(
+                    url, zip_path, workers=4, timeout=20.0, retries=3,
+                    cancel_event=cancel_event, bypass_proxy=bypass_proxy,
+                )
+                last_err = None
+                break
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                last_err = exc
+        if last_err is not None:
+            raise RuntimeError(f"下载 llama.cpp Vulkan 引擎失败：{last_err}") from last_err
+
+    target_dir = Path(sys.prefix) / "llama_vulkan"
+    stage_dir = Path(sys.prefix) / ".llama_vulkan_staging"
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    if on_status:
+        on_status("正在解压并校验 llama-server Vulkan/CPU 引擎…")
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(stage_dir)
+    if not (stage_dir / "llama-server.exe").is_file():
+        # 兼容压缩包内带一层子目录的情况
+        found = list(stage_dir.rglob("llama-server.exe"))
+        if not found:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise RuntimeError("解压后的 llama.cpp 压缩包中未找到 llama-server.exe")
+        inner = found[0].parent
+        shutil.rmtree(target_dir, ignore_errors=True)
+        shutil.move(str(inner), str(target_dir))
+        shutil.rmtree(stage_dir, ignore_errors=True)
+    else:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        shutil.move(str(stage_dir), str(target_dir))
+    exe = target_dir / "llama-server.exe"
+    if not exe.is_file():
+        raise RuntimeError("llama-server.exe 部署后未找到")
+    return exe
 
 _HREF_RE = re.compile(r'href\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
 _PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
@@ -264,22 +358,24 @@ def recommend_tiers_for_hardware(rt_status: dict | None, models_info: dict | Non
     disk_free = float(rt.get("diskFreeGiB") or 0.0)
     rt_note = "" if gpu.get("cudaAvailable") else "（部署时将自动安装完整 CUDA 运行库）"
 
-    if cuda_ok and vram >= 7.0:
-        tiers = ["high"]
-        reason = f"检测到 {gpu.get('name') or 'NVIDIA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选高精度档（Qwen3-ASR 1.7B）{rt_note}。"
-    elif cuda_ok and vram >= 4.0:
-        tiers = ["medium"]
-        reason = f"检测到 {gpu.get('name') or 'NVIDIA 显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选平衡档（Qwen3-ASR 0.6B）{rt_note}。"
+    if cuda_ok and vram >= 3.5:
+        tiers = ["high_gguf"]
+        reason = f"检测到 {gpu.get('name') or '独立显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选 Qwen3-ASR 1.7B Q8_0 GGUF（免装 3 GB PyTorch，Vulkan 加速极速高精）。"
+    elif cuda_ok and vram >= 1.5:
+        tiers = ["medium_gguf"]
+        reason = f"检测到 {gpu.get('name') or '独立显卡'}（{vram:.1f} GiB 显存），硬件推荐勾选 Qwen3-ASR 0.6B Q8_0 GGUF（免装 PyTorch，Vulkan 轻量流畅）。"
     else:
         tiers = ["low", "vad_neural"]
-        reason = "未检测到 4 GiB 以上 NVIDIA 独显，硬件推荐勾选轻量档（SenseVoiceSmall Q8）与 2.2 MB 神经网络 VAD（纯 CPU 流畅且免装 CUDA 运行库）；追求中文唱歌更高精度可加选 FireRedASR。"
+        reason = "未检测到独立显卡，硬件推荐勾选轻量档（SenseVoiceSmall Q8）与 2.2 MB 神经网络 VAD（纯 CPU 流畅且免装重型运行库）。"
 
     models = models_info or {}
     est_bytes = sum(int((models.get(t) or {}).get("totalBytes") or 0) for t in tiers if not (models.get(t) or {}).get("valid"))
     if any(TIER_RUNTIME_KIND.get(t) == "qwen" for t in tiers) and not rt.get("fullReady"):
         est_bytes += int(3.0 * (1024 ** 3))
-    elif any(TIER_RUNTIME_KIND.get(t) in {"sensevoice", "firered"} for t in tiers) and not rt.get("coreReady"):
-        est_bytes += int(0.15 * (1024 ** 3))
+    if any(TIER_RUNTIME_KIND.get(t) == "llama" for t in tiers) and not rt.get("llamaReady"):
+        est_bytes += int(32 * (1024 ** 2))
+    if any(TIER_RUNTIME_KIND.get(t) in {"sensevoice", "firered", "sherpa"} for t in tiers) and not rt.get("coreReady"):
+        est_bytes += int(0.05 * (1024 ** 3))
 
     need_gib = est_bytes / (1024 ** 3)
     enough_disk = (disk_free <= 0) or (disk_free >= need_gib + 1.0)
@@ -303,6 +399,8 @@ def runtime_status(wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE) -> dict:
     gpu = _probe_gpu_safe()
     base_ready = all(pkgs[name]["verified"] for name in BASE_PACKAGES)
     sherpa_ready = base_ready and all(pkgs[name]["verified"] for name in SHERPA_PACKAGES)
+    llama_exe = find_llama_server()
+    llama_ready = base_ready and (llama_exe is not None)
     qwen_ready = base_ready and all(pkgs[name]["verified"] for name in QWEN_PACKAGES)
     disk = shutil.disk_usage(Path(sys.prefix))
     base = {
@@ -312,6 +410,8 @@ def runtime_status(wheel_cache_dir: Path = DEFAULT_WHEEL_CACHE) -> dict:
         "baseReady": base_ready,
         "sherpaReady": sherpa_ready,
         "coreReady": sherpa_ready,
+        "llamaReady": llama_ready,
+        "llamaServerPath": str(llama_exe or ""),
         "qwenReady": qwen_ready,
         "fullReady": qwen_ready,
         "cudaReady": bool(qwen_ready and gpu["cudaAvailable"]),
@@ -581,6 +681,12 @@ def install_profile(
         )
         return _fresh_status()
 
+    if profile == "llama":
+        install_llama_vulkan(
+            on_status=on_status, cancel_event=cancel_event, mirror=mirror, cache_dir=wheel_cache_dir,
+        )
+        return _fresh_status()
+
     if profile == "core":
         _pip_install(
             ["--prefer-binary", "-r", str(root / "requirements-core.txt")],
@@ -672,10 +778,12 @@ def plan_smart_deployment(
         }
 
     needs_sherpa = any(TIER_RUNTIME_KIND[t] in {"sensevoice", "firered", "sherpa"} for t in selected)
+    needs_llama = any(TIER_RUNTIME_KIND[t] == "llama" for t in selected)
     needs_qwen = any(TIER_RUNTIME_KIND[t] == "qwen" for t in selected)
 
-    base_ok = bool(rt.get("baseReady") or rt.get("sherpaReady") or rt.get("coreReady") or rt.get("qwenReady") or rt.get("fullReady"))
+    base_ok = bool(rt.get("baseReady") or rt.get("sherpaReady") or rt.get("coreReady") or rt.get("llamaReady") or rt.get("qwenReady") or rt.get("fullReady"))
     sherpa_ok = bool(rt.get("sherpaReady") if "sherpaReady" in rt else rt.get("coreReady"))
+    llama_ok = bool(rt.get("llamaReady"))
     qwen_ok = bool(rt.get("qwenReady") if "qwenReady" in rt else rt.get("fullReady"))
 
     runtime_profiles: list[str] = []
@@ -686,6 +794,9 @@ def plan_smart_deployment(
     if needs_sherpa and not sherpa_ok:
         runtime_profiles.append("sherpa")
         est_rt_bytes += int(0.03 * (1024 ** 3))
+    if needs_llama and not llama_ok:
+        runtime_profiles.append("llama")
+        est_rt_bytes += int(32 * (1024 ** 2))
     if needs_qwen and not qwen_ok:
         runtime_profiles.append("qwen")
         est_rt_bytes += int(3.0 * (1024 ** 3))
@@ -703,6 +814,8 @@ def plan_smart_deployment(
         parts.append("公共音频基础包（约 15 MB）")
     if "sherpa" in runtime_profiles:
         parts.append("ONNX 引擎（sherpa-onnx，约 21 MB）")
+    if "llama" in runtime_profiles:
+        parts.append("Vulkan/CPU 轻量引擎（llama.cpp，约 30 MB）")
     if "qwen" in runtime_profiles:
         parts.append("高速下载 CUDA Torch + Qwen3-ASR 引擎")
 

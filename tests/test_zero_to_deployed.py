@@ -772,15 +772,22 @@ def test_five_recommendations_e2e():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # 4) 基于本机硬件的自动勾选推荐（含无 PyTorch 仅由 nvidia-smi 检测到硬件显卡的场景）
+    # 4) 基于本机硬件的自动勾选推荐（优先推荐免 PyTorch 的 GGUF 档位，含无 PyTorch 仅由 nvidia-smi 检测到硬件显卡的场景）
     rec_8g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "GTX 1070", "vramGiB": 8.0}, "diskFreeGiB": 100.0})
-    assert rec_8g["tiers"] == ["high"] and rec_8g["enoughDisk"] is True
+    assert rec_8g["tiers"] == ["high_gguf"] and rec_8g["enoughDisk"] is True
     rec_8g_notorch = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "hardwareDetected": True, "name": "GTX 1070", "vramGiB": 8.0}, "diskFreeGiB": 100.0})
-    assert rec_8g_notorch["tiers"] == ["high"]
-    rec_4g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "RTX 3050", "vramGiB": 4.0}, "diskFreeGiB": 100.0})
-    assert rec_4g["tiers"] == ["medium"]
+    assert rec_8g_notorch["tiers"] == ["high_gguf"]
+    rec_2g = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": True, "name": "GTX 1050", "vramGiB": 2.0}, "diskFreeGiB": 100.0})
+    assert rec_2g["tiers"] == ["medium_gguf"]
     rec_cpu = rt_mod.recommend_tiers_for_hardware({"gpu": {"cudaAvailable": False, "hardwareDetected": False, "vramGiB": 0.0}, "diskFreeGiB": 100.0})
     assert rec_cpu["tiers"] == ["low", "vad_neural"]
+
+    # 5) 四组运行库严格互不隶属（选 GGUF 绝不拉 sherpa/qwen；选 low 绝不拉 llama/qwen）
+    empty_rt = {"baseReady": False, "sherpaReady": False, "llamaReady": False, "qwenReady": False, "diskFreeGiB": 50.0}
+    p_gguf = rt_mod.plan_smart_deployment(["medium_gguf", "high_gguf"], empty_rt, {})
+    assert p_gguf["runtimeProfiles"] == ["base", "llama"], f"GGUF 不应混入其他运行库：{p_gguf}"
+    p_low = rt_mod.plan_smart_deployment(["low"], empty_rt, {})
+    assert p_low["runtimeProfiles"] == ["base", "sherpa"], f"low 不应混入 llama/qwen：{p_low}"
 
 
 def test_strict_runtime_isolation_and_standalone_bootstrap():

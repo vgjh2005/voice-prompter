@@ -22,6 +22,8 @@ class Evidence:
     coverage: float
     position: float
     matched_chars: int
+    matched_start: int = 0
+    matched_end: int = 0
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,8 @@ def compare(
         coverage=matched / max(1, len(expected)),
         position=end / max(1, len(expected)),
         matched_chars=matched,
+        matched_start=start,
+        matched_end=end,
     )
 
 
@@ -106,6 +110,7 @@ class HybridMatcher:
         self._recovery_votes = 0
         self._tracked_index: int | None = None
         self._sentence_history = ""
+        self.best_matched_end = 0
         self.lost = False
 
     def reset(self) -> None:
@@ -114,6 +119,7 @@ class HybridMatcher:
         self._recovery_votes = 0
         self._tracked_index = None
         self._sentence_history = ""
+        self.best_matched_end = 0
         self.lost = False
 
     def _clear_recovery(self) -> None:
@@ -181,6 +187,7 @@ class HybridMatcher:
         if self._tracked_index != document.index:
             self._tracked_index = document.index
             self._sentence_history = ""
+            self.best_matched_end = 0
 
         actual_raw = normalize_text(text)[-MATCH_CONFIG["maxRecognizedChars"]:]
         actual = canonicalize_for_language(actual_raw, language) if phonetic else actual_raw
@@ -249,11 +256,27 @@ class HybridMatcher:
 
         if evidence.index == document.index:
             self._clear_recovery()
-            # 极早档（弹唱/快歌）允许覆盖率 >= 0.42 即可超前触发下一句提词。
-            min_cov = 0.42 if timing == "very_early" else 0.50
-            enough_of_current = evidence.coverage >= min_cov and evidence.position >= trigger_cfg["trigger"]
-            # 在极早档允许 partial 在高置信度下也能提前报下一句，进一步压低唱歌延迟！
-            can_trigger_now = final or (timing == "very_early" and evidence.similarity >= thresholds["advance"] + 0.08)
+            expected_len = max(1, len(document.utterances[evidence.index].normalized))
+            if evidence.matched_end > self.best_matched_end:
+                self.best_matched_end = evidence.matched_end
+            # 短句（<= 5 字）快速推进：一旦匹配过半即可立即提前报下一句，避免短句跟丢；
+            # 长句（>= 16 字，标准/稍晚档）适当要求读到更接近句尾（剩余 <= 5 字或达到触发点），减少未读完就误跳。
+            is_short_utt = expected_len <= 5
+            if is_short_utt:
+                min_cov = 0.40
+                eff_trigger = min(trigger_cfg["trigger"], 0.50)
+            else:
+                min_cov = 0.42 if timing == "very_early" else 0.50
+                eff_trigger = trigger_cfg["trigger"]
+                if expected_len >= 16 and timing in {"standard", "late"}:
+                    eff_trigger = max(eff_trigger, (expected_len - 5) / expected_len)
+            enough_of_current = evidence.coverage >= min_cov and evidence.position >= eff_trigger
+            # 在极早档或独立短句下允许 partial 在高置信度时也能提前报下一句，进一步压低延迟！
+            can_trigger_now = (
+                final
+                or (timing == "very_early" and evidence.similarity >= thresholds["advance"] + 0.08)
+                or (is_short_utt and evidence.similarity >= thresholds["advance"] + 0.05)
+            )
             if can_trigger_now and enough_of_current and evidence.similarity >= thresholds["advance"]:
                 if document.next is not None:
                     advance_to = document.index + 1

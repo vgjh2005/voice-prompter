@@ -17,7 +17,8 @@ ADDON_PKG_PARENT = ROOT / "addon" / "globalPlugins"
 sys.path.insert(0, str(ADDON_PKG_PARENT))
 sys.path.insert(0, str(ROOT))
 
-from voicePrompter.core.document import TimedDocument, normalize_text
+from voicePrompter import settings as vp_settings
+from voicePrompter.core.document import TimedDocument, extract_remaining_text, normalize_text
 from voicePrompter.core.language import LanguageTracker, parse_voice_command
 from voicePrompter.core.matcher import HybridMatcher
 from voicePrompter.core.phonetics import char_match_score, text_to_pinyin_key
@@ -25,6 +26,7 @@ from voicePrompter.core.phonetics_data import char_pinyin
 from voicePrompter.core.rate import SpeakingRateFollower, TempoTracker
 from voicePrompter.core.scheduler import LookaheadScheduler, SpeechDurationEstimator
 from voicePrompter.core.state import AppState, AppStateStore
+from voicePrompter.services.clipboard import ClipboardMonitor
 from voicePrompter.services.lyrics_cache import LocalLyricsLibrary
 
 
@@ -62,6 +64,21 @@ def check_lrc_and_document():
     assert abs(doc.interval_to_next(1) - 10.5) < 0.01
 
 
+    # 逐标点分句 + 太短分句智能合并测试
+    punct_text = "大家好，欢迎来到直播间，今天天气真好，我们一起来唱一首经典老歌，希望大家会喜欢！谢谢！"
+    pdoc = TimedDocument(punct_text, mode="speech")
+    # “大家好，” (3字) 应向后合并为 “大家好，欢迎来到直播间，”；其余按逗号/感叹号自然切句
+    assert len(pdoc) >= 4, f"应按标点切分为多句：{pdoc.utterances}"
+    assert pdoc.utterances[0].text.startswith("大家好") and "欢迎来到直播间" in pdoc.utterances[0].text
+    assert any("今天天气真好" in u.text for u in pdoc.utterances)
+    assert pdoc.utterances[-1].text == "谢谢！"
+
+    # 句内忘词/卡壳后半句精准提取测试
+    rem = extract_remaining_text("今天天气真好，我们一起来唱一首经典老歌", 8, overlap_chars=2)
+    assert rem.startswith("我们一起来") and rem.endswith("经典老歌"), f"后半句提取错误：{rem}"
+    assert extract_remaining_text("你好世界", 10, overlap_chars=2) == ""
+
+
 def check_hybrid_matcher():
     # 1. 长句被去重识别器切为 4 段增量，且带多个同音错字（无需 100% 正确）仍流畅推进！
     doc = TimedDocument("各位亲爱的来宾大家好欢迎来到今天的活动现场。\n接下来有请主持人上台发言。", mode="speech")
@@ -81,6 +98,19 @@ def check_hybrid_matcher():
     matcher.reset()
     early = matcher.process(song, "后来我总算学汇了", "zh", True, "very_early", "standard", phonetic=True)
     assert early.advance_to == 1, f"弹唱极早档应提前触发下一句：{early}"
+
+
+    # 3. 独立短句（<=5 字）快速触发下一句，且长句记录精确 matched_end 供卡壳续词使用
+    short_doc = TimedDocument("谢谢！\n下面进入下一首歌曲。", mode="speech")
+    matcher.reset()
+    sd = matcher.process(short_doc, "谢谢", "zh", False, "standard", "standard", phonetic=True)
+    assert sd.advance_to == 1, f"独立短句应高置信度快速推进：{sd}"
+
+    long_doc = TimedDocument("今天天气真好我们一起来唱一首经典老歌。\n下一句。", mode="speech")
+    matcher.reset()
+    ld = matcher.process(long_doc, "今天天气真好我们", "zh", True, "standard", "standard", phonetic=True)
+    assert ld.advance_to is None and ld.evidence is not None and ld.evidence.matched_end >= 8
+    assert matcher.best_matched_end >= 8
 
 
 def check_lookahead_scheduler():
@@ -187,15 +217,72 @@ def check_local_lyrics_cache():
 
 
 def check_voice_commands_and_rate():
+    # 默认自定义语音命令测试（上一句/下一句/再读一遍/从头开始/搜索歌曲/哼唱识别/切换语种）
     assert parse_voice_command("切换粤语", following=True) == ("language", "yue")
-    assert parse_voice_command("唱一句找歌词", following=False) == ("control", "search_sing")
+    assert parse_voice_command("切换到国语", following=True) == ("language", "zh")
+    assert parse_voice_command("唱一句找歌词", following=False) == ("control", "sing_search")
+    assert parse_voice_command("哼唱识别", following=True) == ("control", "sing_search")
+    assert parse_voice_command("上一句", following=True) == ("control", "prev_sentence")
+    assert parse_voice_command("下一句", following=True) == ("control", "next_sentence")
+    assert parse_voice_command("再读一遍", following=True) == ("control", "repeat_current")
+    assert parse_voice_command("从头开始", following=True) == ("control", "restart_document")
     assert parse_voice_command("第2个", following=False, has_candidates=True) == ("pick_candidate", "2")
     assert parse_voice_command("搜歌后来", following=False) == ("search_query", "后来")
-    assert parse_voice_command("搜歌后来", following=True) is None  # 跟随中防误触正文
+    assert parse_voice_command("搜索歌曲稻香", following=True) == ("search_query", "稻香")
 
+    # 直播防误触前缀 + 用户自定义短关键字 + 留空禁用命令
+    custom_cmds = {"next_sentence": ["过下一条"], "prev_sentence": [], "search_song": ["点歌"]}
+    assert parse_voice_command("过下一条", following=True, commands=custom_cmds, prefix="小提") is None
+    assert parse_voice_command("小提过下一条", following=True, commands=custom_cmds, prefix="小提") == ("control", "next_sentence")
+    assert parse_voice_command("上一句", following=True, commands=custom_cmds) is None
+    assert parse_voice_command("小提点歌青花瓷", following=True, commands=custom_cmds, prefix="小提") == ("search_query", "青花瓷")
+    assert parse_voice_command("下一句", following=True, enabled=False) is None
+
+    # 已去除自动语言锁定检测：observe() 不再自动锁定
     lt = LanguageTracker("auto")
     assert not lt.observe("yue")
-    assert lt.observe("yue") and lt.locked and lt.language == "yue"
+    assert not lt.observe("yue") and not lt.locked and lt.mode == "auto" and lt.status() == "自动识别"
+    lt.set_manual("yue")
+    assert lt.locked and lt.language == "yue" and lt.mode == "yue"
+
+    # 每种语音接口参数记忆测试
+    vp_settings.reset_fallback()
+    pmap = {}
+    vp_settings.set_voice_driver_profile_in_map(pmap, "NewAISound", voice="xiaoyan", rate=55, pitch=33, volume=100, lang="zh")
+    vp_settings.set_voice_driver_profile_in_map(pmap, "sapi4_32", voice="v1", rate=19, pitch=27, volume=22, lang="zh")
+    vp_settings.save_voice_driver_profiles(pmap)
+    p1 = vp_settings.get_voice_driver_profile("NewAISound", lang="zh")
+    p2 = vp_settings.get_voice_driver_profile("sapi4_32", lang="zh")
+    assert p1 and p1["rate"] == 55 and p1["pitch"] == 33
+    assert p2 and p2["rate"] == 19 and p2["volume"] == 22
+
+    # 剪贴板监视器空基线与防吞首次复制测试
+    clip_events = []
+    seq = [1]
+    clip = [""]
+    cm = ClipboardMonitor(
+        timer=None,
+        on_text=lambda t: clip_events.append(("text", t)),
+        on_ignored=lambda: clip_events.append(("ignored", "")),
+        on_toggle=lambda e: clip_events.append(("toggle", e)),
+        seq_getter=lambda: seq[0],
+    )
+    cm.set_enabled(True, getter=lambda: (_ for _ in ()).throw(OSError("empty")))
+    seq[0] += 1
+    clip[0] = "你好，测试剪贴板监视。"
+    cm.poll(lambda: clip[0], busy=False)
+    assert ("text", "你好，测试剪贴板监视。") in clip_events
+
+    # MPC-HC 原生解析与亚秒插值测试
+    from sidecar.smtc_sync import MpcHcInterpolator, parse_mpchc_status_playing, parse_mpchc_time_text
+    assert parse_mpchc_time_text("00:35 / 04:08") == (35.0, 248.0, False)
+    assert parse_mpchc_time_text("01:02:03.500 / 01:10:00.000") == (3723.5, 4200.0, True)
+    assert parse_mpchc_status_playing("正在播放\u2001[FLAC 2.0]") is True
+    assert parse_mpchc_status_playing("已暂停\u2001[FLAC 2.0]") is False
+    interp = MpcHcInterpolator()
+    s1 = interp.refine({"position": 20.0, "duration": 240.0, "playing": True, "title": "测试", "subsecond": False}, 100.0)
+    s2 = interp.refine({"position": 20.0, "duration": 240.0, "playing": True, "title": "测试", "subsecond": False}, 100.4)
+    assert s2["position"] > s1["position"] and abs(s2["position"] - 20.4) < 0.05
 
     rf = SpeakingRateFollower()
     rf.note(0, 10, 0.0, 1.0, False, False)
@@ -365,15 +452,15 @@ def check_phase2_language_packs_and_mixed_en():
     dec = m.process(doc_mix, "babe我真系好挂住你 luv you forever", "yue", True, "standard", "standard", phonetic=True)
     assert dec.advance_to == 1, f"粤语混英语近音匹配应流畅推进：{dec}"
 
-    # 2. 默认语言仅内置 zh/yue，且遇到 "en" 不误切走语言锁
+    # 2. 默认语言仅内置 zh/yue，且自动模式不再触发自动锁定
     tmp = Path(tempfile.mkdtemp(prefix="vp2-langpack-test-"))
     try:
         reg = LanguagePackRegistry(tmp)
         assert list(reg.language_choices().keys()) == ["auto", "zh", "yue"]
         lt = LanguageTracker("auto", registry=reg)
-        assert lt.observe("en") is False and not lt.locked  # 未装独立英语包时，混英不破坏自动锁
+        assert lt.observe("en") is False and not lt.locked
         assert lt.observe("yue") is False
-        assert lt.observe("yue") is True and lt.language == "yue"
+        assert lt.observe("yue") is False and not lt.locked and lt.mode == "auto"
 
         # 3. 新增扩展语言（模板 + 自定义同音字表 + 音素映射配套文件 + 专属语音 + 导出/导入闭环）
         ja_pack = reg.create_from_template("ja")
