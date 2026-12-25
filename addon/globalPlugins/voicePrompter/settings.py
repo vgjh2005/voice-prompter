@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import os
+from pathlib import Path
 import re
 
 try:
@@ -11,6 +13,11 @@ try:
         _nvda_config = None
 except ImportError:
     _nvda_config = None
+
+try:
+    import globalVars as _nvda_globalVars
+except ImportError:
+    _nvda_globalVars = None
 
 from .config import DEFAULTS
 
@@ -73,6 +80,93 @@ SPEC = {
 
 _FALLBACK_STORE: dict = deepcopy(DEFAULTS)
 _INITIALIZED = False
+_VOICE_PROFILES_FILE_OVERRIDE: Path | None = None
+_VOICE_PROFILES_FILENAME = "voicePrompterV2_voice_profiles.json"
+
+
+def _voice_profiles_file_path() -> Path | None:
+    """返回独立的语音接口参数 JSON 文件路径（按 NVDA 配置目录隔离，避免 ConfigObj 转义与未保存丢失）。"""
+    if _VOICE_PROFILES_FILE_OVERRIDE is not None:
+        return _VOICE_PROFILES_FILE_OVERRIDE
+    if _nvda_config is None:
+        return None
+    cfg_path = getattr(getattr(_nvda_globalVars, "appArgs", None), "configPath", None) if _nvda_globalVars else None
+    if cfg_path:
+        return Path(str(cfg_path)) / _VOICE_PROFILES_FILENAME
+    try:
+        import NVDAState
+        if getattr(NVDAState.WritePaths, "configDir", None):
+            return Path(str(NVDAState.WritePaths.configDir)) / _VOICE_PROFILES_FILENAME
+    except Exception:
+        pass
+    return None
+
+
+def set_voice_profiles_file_for_test(path: str | Path | None) -> None:
+    """仅供自动化测试指定独立的语音接口参数文件路径。"""
+    global _VOICE_PROFILES_FILE_OVERRIDE
+    _VOICE_PROFILES_FILE_OVERRIDE = Path(path) if path else None
+
+
+def _read_profiles_sidecar_file() -> dict[str, dict]:
+    p = _voice_profiles_file_path()
+    if p is None or not p.is_file():
+        return {}
+    try:
+        parsed = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            return {str(k): dict(v) for k, v in parsed.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _write_profiles_sidecar_file(profiles: dict[str, dict]) -> None:
+    p = _voice_profiles_file_path()
+    if p is None:
+        return
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(profiles, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _normalize_profile_entry(entry: dict) -> dict:
+    return {
+        "voice": str(entry.get("voice") or ""),
+        "rate": max(0, min(100, int(entry.get("rate", DEFAULTS["promptRate"])))),
+        "pitch": max(0, min(100, int(entry.get("pitch", DEFAULTS["promptPitch"])))),
+        "volume": max(0, min(100, int(entry.get("volume", DEFAULTS["promptVolume"])))),
+    }
+
+
+def _clean_profiles_map(profiles: dict | None) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for k, v in (profiles or {}).items():
+        if isinstance(v, dict) and str(k).strip():
+            try:
+                out[str(k).strip()] = _normalize_profile_entry(v)
+            except Exception:
+                continue
+    return out
+
+
+def save_to_disk() -> bool:
+    """将当前配置（含语音接口参数）立即落盘，避免 NVDA 未勾选退出保存时丢失设置。"""
+    initialize()
+    profiles = get_voice_driver_profiles()
+    if profiles:
+        _write_profiles_sidecar_file(profiles)
+    if _nvda_config is None:
+        return True
+    try:
+        _nvda_config.conf.save()
+        return True
+    except Exception:
+        return False
 
 
 def initialize() -> None:
@@ -112,6 +206,20 @@ def update(values: dict) -> None:
     for key, value in values.items():
         if key not in DEFAULTS:
             continue
+        if key == "voiceDriverProfiles":
+            parsed: dict = {}
+            if isinstance(value, dict):
+                parsed = _clean_profiles_map(value)
+                value = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+            else:
+                try:
+                    raw_obj = json.loads(str(value or "{}"))
+                    if isinstance(raw_obj, dict):
+                        parsed = _clean_profiles_map(raw_obj)
+                        value = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    parsed = {}
+            _write_profiles_sidecar_file(parsed)
         if _nvda_config is not None:
             try:
                 _nvda_config.conf[SECTION][key] = value
@@ -129,14 +237,21 @@ def reset_fallback() -> None:
 
 # ---------- 按语音接口记住各自参数（音色/语速/语调/音量） ----------
 def get_voice_driver_profiles() -> dict[str, dict]:
+    merged: dict[str, dict] = {}
     raw = get("voiceDriverProfiles") or "{}"
     if isinstance(raw, dict):
-        return deepcopy(raw)
-    try:
-        parsed = json.loads(str(raw))
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+        merged.update(_clean_profiles_map(raw))
+    else:
+        try:
+            parsed = json.loads(str(raw))
+            if isinstance(parsed, dict):
+                merged.update(_clean_profiles_map(parsed))
+        except Exception:
+            pass
+    file_profiles = _read_profiles_sidecar_file()
+    if file_profiles:
+        merged.update(_clean_profiles_map(file_profiles))
+    return deepcopy(merged)
 
 
 def get_voice_driver_profile(driver: str, lang: str = "", profiles: dict | None = None) -> dict | None:
@@ -148,10 +263,10 @@ def get_voice_driver_profile(driver: str, lang: str = "", profiles: dict | None 
     if lang:
         scoped = data.get(f"{lang}:{drv}")
         if isinstance(scoped, dict):
-            return dict(scoped)
+            return _normalize_profile_entry(scoped)
     generic = data.get(drv)
     if isinstance(generic, dict):
-        return dict(generic)
+        return _normalize_profile_entry(generic)
     return None
 
 
@@ -181,8 +296,10 @@ def set_voice_driver_profile_in_map(
 
 
 def save_voice_driver_profiles(profiles: dict) -> None:
-    cleaned = {str(k): v for k, v in (profiles or {}).items() if isinstance(v, dict)}
+    cleaned = _clean_profiles_map(profiles)
+    _write_profiles_sidecar_file(cleaned)
     update({"voiceDriverProfiles": json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))})
+    save_to_disk()
 
 
 # ---------- 自定义语音命令关键字 ----------

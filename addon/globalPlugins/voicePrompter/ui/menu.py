@@ -118,6 +118,7 @@ class PrompterMenuView:
         self._menu.AppendSeparator()
         add_action("sing_search", "唱一句自动找歌词(&F)", self._controller.toggle_sing_search)
         add_action("search_dialog", "搜歌与本地歌词库(&Q)…", self._controller.open_song_search, speech_delay=False)
+        add_action("lx_sources", "管理 LX Music 自定义音源(&M)…", self._controller.open_lx_source_dialog, speech_delay=False)
         add_action("align_lyrics", "离线为纯歌词生成 LRC 时间轴(&A)…", self._controller.open_align_dialog, speech_delay=False)
         add_action("open_file", "打开 TXT / LRC 文稿(&O)…", self._controller.open_document, speech_delay=False)
         add_action("capture", "捕获当前剪贴板文本(&I)", self._controller.capture_clipboard)

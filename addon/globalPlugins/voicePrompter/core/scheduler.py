@@ -12,10 +12,84 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
 
 from ..config import PROMPT_CONFIG
 from .document import TimedDocument, Utterance, spoken_unit_count
 from .rate import TempoTracker
+
+_SUBCUE_SEP_RE = re.compile(r"[\s,，、;；]+")
+# 常见中文自然分句边界（在这些字前面切分，或在“的/了/着/过”后切分，避免把“一样/现在”等词劈成两半）
+_CN_CLAUSE_BEFORE = frozenset("但而却又也都就才是把被给让和与跟向往为因若当只再已还未曾亦将")
+_CN_CLAUSE_AFTER = frozenset("的了着过吗呢吧啊呀")
+
+
+def split_long_lyric_cue(text: str, line_duration: float) -> tuple[str, str, float] | None:
+    """将单行过长且有足够演唱时长的 LRC 句自动拆为前后两段分拍提词，避免一次念太长导致提前读太多。
+
+    返回 (part1, part2, part2_delay_seconds) 或 None（无需拆分）。
+    """
+    raw = (text or "").strip()
+    total_units = spoken_unit_count(raw)
+    if total_units < 10 or line_duration < 3.2:
+        return None
+
+    # 1. 优先按句内天然停顿符（空格/逗号/顿号/分号）就近中点拆分
+    seps = list(_SUBCUE_SEP_RE.finditer(raw))
+    if seps:
+        best = None
+        best_balance = 999
+        for m in seps:
+            left = raw[:m.start()].strip()
+            right = raw[m.end():].strip()
+            lu = spoken_unit_count(left)
+            ru = spoken_unit_count(right)
+            if lu >= 3 and ru >= 3:
+                bal = abs(lu - ru)
+                if bal < best_balance:
+                    best_balance = bal
+                    best = (left, right, lu)
+        if best is not None:
+            left, right, lu = best
+            delay = min(line_duration * 0.68, max(1.8, lu * 0.42))
+            if line_duration - delay >= 1.3:
+                return left, right, round(delay, 2)
+
+    # 2. 无标点长句（>=11 音节且本句演唱窗口 >= 4.2s）：优先找自然语法边界，绝不生硬把双字词劈成两半
+    if total_units >= 11 and line_duration >= 4.2:
+        ideal = len(raw) / 2.0
+        best_idx: int | None = None
+        best_score = 999.0
+        lo = max(4, int(len(raw) * 0.35))
+        hi = min(len(raw) - 4, int(len(raw) * 0.68))
+        for pos in range(lo, hi + 1):
+            ch = raw[pos]
+            prev = raw[pos - 1]
+            # 绝不切在连续 ASCII 英文单词内部
+            if prev.isascii() and prev.isalpha() and ch.isascii() and ch.isalpha():
+                continue
+            dist = abs(pos - ideal)
+            if ch in _CN_CLAUSE_BEFORE:
+                score = dist - 1.8
+            elif prev in _CN_CLAUSE_AFTER:
+                score = dist - 1.2
+            else:
+                score = dist + 2.0
+            if score < best_score:
+                best_score = score
+                best_idx = pos
+        # 若找不到自然分句点且句子不算太长（<=12 字），宁可整句保留也不生劈词
+        if best_idx is None or (best_score > 2.5 and total_units <= 12):
+            return None
+        left = raw[:best_idx].strip()
+        right = raw[best_idx:].strip()
+        lu = spoken_unit_count(left)
+        ru = spoken_unit_count(right)
+        if lu >= 4 and ru >= 4:
+            delay = min(line_duration * 0.62, max(2.0, lu * 0.42))
+            if line_duration - delay >= 1.5:
+                return left, right, round(delay, 2)
+    return None
 
 
 @dataclass(frozen=True)
@@ -36,16 +110,16 @@ class SpeechDurationEstimator:
 
     @staticmethod
     def _default_cps(rate: int) -> float:
-        # 语速 50 约 4.8 字/秒，语速 70 约 6.8 字/秒，语速 30 约 3.2 字/秒
+        # 语速 50 约 6.2 字/秒，语速 73 约 7.9 字/秒，语速 30 约 4.8 字/秒
         rate = max(0, min(100, int(rate)))
-        return max(2.2, min(11.0, 2.2 + (rate / 100.0) * 6.0))
+        return max(2.6, min(12.5, 2.6 + (rate / 100.0) * 7.2))
 
     def estimate_seconds(self, text: str, voice_id: str, rate: int) -> float:
         units = spoken_unit_count(text)
         bucket = int(rate) // 5 * 5
         cps = self._cps_table.get((voice_id, bucket), self._default_cps(rate))
-        # 加上 0.25s 语音引擎起播开销
-        return 0.25 + (units / max(1.8, cps))
+        # 加上 0.15s 语音引擎起播开销
+        return 0.15 + (units / max(1.8, cps))
 
     def observe(self, text: str, voice_id: str, rate: int, actual_seconds: float) -> None:
         units = spoken_unit_count(text)
@@ -87,19 +161,22 @@ class LookaheadScheduler:
         self.tempo = TempoTracker()
         self._cued_indices: set[int] = set()
         self._beeped_indices: set[int] = set()
+        self._pending_tail_cue: tuple[int, float, str, float] | None = None  # (idx, target_time, text, max_time)
         self._anchor_song_time: float | None = None
         self._anchor_monotonic: float | None = None
         self._media_playing: bool = False
         self.timeline_offset: float = 0.0   # LRC 与实际伴奏前奏的自动/手动偏移（正值表示 LRC 提前/伴奏更早开唱）
         self._offset_locked: bool = False
 
-    def reset(self) -> None:
+    def reset(self, *, keep_media_clock: bool = False) -> None:
         self.tempo.reset()
         self._cued_indices.clear()
         self._beeped_indices.clear()
-        self._anchor_song_time = None
-        self._anchor_monotonic = None
-        self._media_playing = False
+        self._pending_tail_cue = None
+        if not keep_media_clock:
+            self._anchor_song_time = None
+            self._anchor_monotonic = None
+            self._media_playing = False
         self.timeline_offset = 0.0
         self._offset_locked = False
 
@@ -109,6 +186,7 @@ class LookaheadScheduler:
         self._offset_locked = True
         self._cued_indices.clear()
         self._beeped_indices.clear()
+        self._pending_tail_cue = None
         return self.timeline_offset
 
     def lock_offset_from_asr(self, document: TimedDocument, matched_index: int, media_position: float) -> float | None:
@@ -133,12 +211,15 @@ class LookaheadScheduler:
         self._cued_indices.add(index)
 
     def sync_media_timeline(self, song_time: float, playing: bool, now: float) -> None:
-        """由伴奏播放器（如 Windows SMTC）更新精确歌曲秒数。"""
-        # 如果检测到用户大幅拖拽进度条（跳跃超过 3 秒），重置已报词集合以便重新提前播报。
-        current = self.current_song_time(now)
-        if current is not None and abs(song_time - current) > 3.0:
-            self._cued_indices.clear()
-            self._beeped_indices.clear()
+        """由伴奏播放器（如内置播放器 / Windows SMTC）更新精确歌曲秒数。"""
+        # 用不含 timeline_offset 的原始播放时钟检测大幅拖进度（>3 秒），避免非零偏移触发每帧误清 _cued_indices！
+        if self._anchor_song_time is not None and self._anchor_monotonic is not None:
+            raw_elapsed = max(0.0, float(now) - self._anchor_monotonic) if self._media_playing else 0.0
+            raw_expected = max(0.0, self._anchor_song_time + raw_elapsed * self.tempo.ratio)
+            if abs(float(song_time) - raw_expected) > 3.0:
+                self._cued_indices.clear()
+                self._beeped_indices.clear()
+                self._pending_tail_cue = None
         self._anchor_song_time = max(0.0, float(song_time))
         self._anchor_monotonic = float(now)
         self._media_playing = bool(playing)
@@ -194,62 +275,117 @@ class LookaheadScheduler:
             if live_idx > document.index:
                 actions.append(CueAction(kind="sync_index", sentence_index=live_idx, reason="media_clock"))
 
-        # 2. 找到下一个尚未到达开唱时间、且尚未提前播报的句子。
-        target: Utterance | None = None
+        # 1.5 长句下半段分拍提词（若当前句前半段已报出，在唱到下半段前再精准报出后半段，不提前 5 秒一口气念完）
+        if document.mode == "singing_accompaniment" and self._pending_tail_cue is not None:
+            t_idx, t_target, t_text, t_max = self._pending_tail_cue
+            if song_time >= t_max:
+                self._pending_tail_cue = None
+            else:
+                tail_est = self.estimator.estimate_seconds(t_text, voice_id, rate)
+                tail_la = max(min_lookahead, min(max_lookahead, tail_est + margin_seconds))
+                if (t_target - song_time) / max(0.5, self.tempo.ratio) <= tail_la:
+                    self._pending_tail_cue = None
+                    actions.append(
+                        CueAction(
+                            kind="prompt",
+                            sentence_index=t_idx,
+                            text=t_text,
+                            short=False,
+                            reason="sub_cue",
+                        )
+                    )
+
+        # 2. 分别定位下一个待提前报词句（跳过已报句，避免密句阻塞）与下一个待踩拍提示音句（不因已报词跳过进唱提示音）
+        prompt_target: Utterance | None = None
+        beep_target: Utterance | None = None
         for item in document.utterances:
             if item.start_time is None:
                 continue
             if item.start_time >= song_time - 0.15:
-                target = item
-                break
-        if target is None or target.start_time is None:
-            return actions
+                if beep_target is None:
+                    beep_target = item
+                if prompt_target is None and item.index not in self._cued_indices:
+                    prompt_target = item
+                if beep_target is not None and prompt_target is not None:
+                    break
 
-        time_until = target.start_time - song_time
-        # 将歌曲时间差折算为真实墙钟秒数（弹唱慢唱时倍率 < 1，真实等待时间更长）
-        real_seconds_until = time_until / max(0.5, self.tempo.ratio)
+        if prompt_target is not None and prompt_target.start_time is not None:
+            time_until = prompt_target.start_time - song_time
+            real_seconds_until = time_until / max(0.5, self.tempo.ratio)
+            gap = document.gap_before(prompt_target.index)
+            if gap is None:
+                prev_start = document.utterances[prompt_target.index - 1].start_time if prompt_target.index > 0 else 0.0
+                gap = max(0.0, prompt_target.start_time - (prev_start or 0.0))
+            is_intro_or_interlude = (prompt_target.index == 0 and prompt_target.start_time >= 3.0) or (gap >= interlude_threshold)
 
-        gap = document.gap_before(target.index)
-        if gap is None:
-            prev_start = document.utterances[target.index - 1].start_time if target.index > 0 else 0.0
-            gap = max(0.0, target.start_time - (prev_start or 0.0))
-        is_intro_or_interlude = (target.index == 0 and target.start_time >= 3.0) or (gap >= interlude_threshold)
-
-        # 弹唱模式下，只有在前奏/长间奏期间由虚拟时钟主动提前报词；正常连唱仍由 ASR 精确跟唱触发，
-        # 避免自由变速弹唱时虚拟时钟过早抢跑！
-        if document.mode == "singing_live" and not is_intro_or_interlude:
-            return actions
-
-        full_est = self.estimator.estimate_seconds(target.text, voice_id, rate)
-        prompt_text, is_short = format_prompt_text(
-            target,
-            length_mode=length_mode,
-            available_seconds=gap if target.index > 0 else target.start_time,
-            estimated_full_seconds=full_est,
-        )
-        speech_est = self.estimator.estimate_seconds(prompt_text, voice_id, rate)
-        desired_lookahead = max(min_lookahead, min(max_lookahead, speech_est + margin_seconds))
-
-        if target.index not in self._cued_indices and real_seconds_until <= desired_lookahead:
-            self._cued_indices.add(target.index)
-            actions.append(
-                CueAction(
-                    kind="prompt",
-                    sentence_index=target.index,
-                    text=prompt_text,
-                    short=is_short,
-                    reason="interlude" if is_intro_or_interlude else "lookahead",
+            # 弹唱模式下，只有在前奏/长间奏期间由虚拟时钟主动提前报词；正常连唱仍由 ASR 精确跟唱触发
+            if not (document.mode == "singing_live" and not is_intro_or_interlude):
+                full_est = self.estimator.estimate_seconds(prompt_target.text, voice_id, rate)
+                prompt_text, is_short = format_prompt_text(
+                    prompt_target,
+                    length_mode=length_mode,
+                    available_seconds=gap if prompt_target.index > 0 else prompt_target.start_time,
+                    estimated_full_seconds=full_est,
                 )
-            )
+                # 伴奏模式下若未触发短提示且本句过长（>=10字带停顿或>=11字且本句时长>=4.2s），自动拆为两段分拍提词！
+                tail_plan: tuple[int, float, str, float] | None = None
+                if document.mode == "singing_accompaniment" and not is_short and length_mode != "short":
+                    nxt_utt = (
+                        document.utterances[prompt_target.index + 1]
+                        if prompt_target.index + 1 < len(document.utterances)
+                        else None
+                    )
+                    line_dur = (
+                        max(0.0, float(nxt_utt.start_time) - float(prompt_target.start_time))
+                        if (nxt_utt is not None and nxt_utt.start_time is not None)
+                        else 5.0
+                    )
+                    split_res = split_long_lyric_cue(prompt_text, line_dur)
+                    if split_res is not None:
+                        p1, p2, p2_delay = split_res
+                        prompt_text = p1
+                        tail_target = float(prompt_target.start_time) + p2_delay
+                        tail_max = (
+                            float(nxt_utt.start_time) - 0.6
+                            if (nxt_utt is not None and nxt_utt.start_time is not None)
+                            else tail_target + 3.0
+                        )
+                        tail_plan = (prompt_target.index, tail_target, p2, tail_max)
+
+                speech_est = self.estimator.estimate_seconds(prompt_text, voice_id, rate)
+                desired_lookahead = max(min_lookahead, min(max_lookahead, speech_est + margin_seconds))
+                # 连唱相邻句（2.5s <= gap < 6.0s）：绝不在上一句刚开口前半段就抢报下一句，
+                # 等唱过上一句中后段再准时报出下一句，避免“还很久没唱到就提前播”！
+                if prompt_target.index > 0 and 2.5 <= gap < 6.0:
+                    desired_lookahead = min(desired_lookahead, max(min_lookahead, gap * 0.48))
+
+                if prompt_target.index not in self._cued_indices and real_seconds_until <= desired_lookahead:
+                    self._cued_indices.add(prompt_target.index)
+                    self._pending_tail_cue = tail_plan
+                    actions.append(
+                        CueAction(
+                            kind="prompt",
+                            sentence_index=prompt_target.index,
+                            text=prompt_text,
+                            short=is_short,
+                            reason="interlude" if is_intro_or_interlude else "lookahead",
+                        )
+                    )
 
         # 3. 长间奏或长前奏开唱前 0.9 秒给一个轻提示音帮助进唱踩拍。
-        if (
-            interlude_beep
-            and is_intro_or_interlude
-            and target.index not in self._beeped_indices
-            and 0.15 <= real_seconds_until <= 1.0
-        ):
-            self._beeped_indices.add(target.index)
-            actions.append(CueAction(kind="beep", sentence_index=target.index, reason="pre_entry_beep"))
+        if interlude_beep and beep_target is not None and beep_target.start_time is not None:
+            b_gap = document.gap_before(beep_target.index)
+            if b_gap is None:
+                b_prev = document.utterances[beep_target.index - 1].start_time if beep_target.index > 0 else 0.0
+                b_gap = max(0.0, beep_target.start_time - (b_prev or 0.0))
+            b_intro_or_interlude = (beep_target.index == 0 and beep_target.start_time >= 3.0) or (b_gap >= interlude_threshold)
+            b_real_until = (beep_target.start_time - song_time) / max(0.5, self.tempo.ratio)
+            if (
+                b_intro_or_interlude
+                and beep_target.index not in self._beeped_indices
+                and 0.15 <= b_real_until <= 1.0
+            ):
+                self._beeped_indices.add(beep_target.index)
+                actions.append(CueAction(kind="beep", sentence_index=beep_target.index, reason="pre_entry_beep"))
 
         return actions

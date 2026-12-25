@@ -111,9 +111,9 @@ DEFAULTS = {
     "stallReminderSeconds": 2.0,
 
     # 唱歌提前提词（LRC 时间轴 + 伴奏/弹唱）
-    "lookaheadMarginSeconds": 1.0,      # 念完提词后留给歌手吸气准备的反应余量（秒）
-    "minLookaheadSeconds": 1.8,         # 最短提前量（秒）
-    "maxLookaheadSeconds": 5.0,         # 最长提前量（秒）
+    "lookaheadMarginSeconds": 0.2,      # 念完提词后留给歌手吸气准备的反应余量（秒）
+    "minLookaheadSeconds": 0.8,         # 最短提前量（秒）
+    "maxLookaheadSeconds": 2.0,         # 最长提前量（秒）
     "syncWithSystemMedia": True,        # 伴奏模式自动同步 Windows 正在播放的媒体时间轴（SMTC）
     "interludeCueBeep": True,           # 长间奏开唱前 1 秒播放轻提示音帮助踩点
     "interludeThresholdSeconds": 7.0,   # 超过此间隔视为长间奏
@@ -201,10 +201,16 @@ DEFAULT_VOICE_COMMANDS: dict[str, list[str]] = {
     "restart_document": ["从头开始", "回到第一句"],
     "search_song": ["搜索歌曲", "搜歌", "搜索歌词", "找歌词"],
     "sing_search": ["哼唱识别", "唱一句找歌词", "听歌找歌词", "听唱识曲"],
+    "play_pause": ["暂停播放"],
+    "play_resume": ["继续播放", "恢复播放"],
+    "play_stop": ["停止播放", "关闭播放"],
+    "play_prev": ["上一首", "换上一首"],
+    "play_next": ["下一首", "换下一首", "切歌"],
+    "play_rewind": ["快退", "后退十秒"],
+    "play_forward": ["快进", "前进十秒"],
     "lang_zh": ["切换到国语", "切换国语", "切换普通话", "普通话模式", "国语模式"],
     "lang_yue": ["切换到粤语", "切换粤语", "粤语模式", "切换广东话"],
     "lang_auto": ["自动语言", "恢复自动语言", "自动识别语言"],
-    "repeat_next": ["提前听下一句", "报下一句"],
     "pause": ["暂停提词", "暂停跟随", "提词暂停"],
     "resume": ["继续提词", "恢复跟随", "继续跟随"],
     "stop": ["停止提词", "停止跟随", "结束提词"],
@@ -218,10 +224,16 @@ VOICE_COMMAND_LABELS: list[tuple[str, str]] = [
     ("restart_document", "从头开始（回到第 1 句）"),
     ("search_song", "搜索歌曲（前缀，后面直接念歌名或歌词）"),
     ("sing_search", "哼唱识别 / 听唱找歌词"),
+    ("play_pause", "暂停播放"),
+    ("play_resume", "继续播放"),
+    ("play_stop", "停止播放"),
+    ("play_prev", "上一首"),
+    ("play_next", "下一首"),
+    ("play_rewind", "快退 10 秒"),
+    ("play_forward", "快进 10 秒"),
     ("lang_zh", "切换到国语（普通话）"),
     ("lang_yue", "切换到粤语"),
     ("lang_auto", "切换到自动语言"),
-    ("repeat_next", "提前听下一句"),
     ("pause", "暂停提词"),
     ("resume", "继续提词"),
     ("stop", "停止提词"),

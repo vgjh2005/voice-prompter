@@ -52,10 +52,11 @@ class VoiceChoice:
 
 
 def split_voice(identifier: str) -> tuple[str, str]:
-    if "|" in (identifier or ""):
-        synth, voice = identifier.split("|", 1)
-        if synth and voice:
-            return synth, voice
+    raw = (identifier or "").strip()
+    if "|" in raw:
+        synth, voice = raw.split("|", 1)
+        if synth.strip():
+            return synth.strip(), voice
     return "", ""
 
 
@@ -185,6 +186,7 @@ class VoiceHostClient:
         self._next_id = 0
         self._callbacks: dict[int, Callable[[bool, str, float], None]] = {}
         self._closed = False
+        self._ever_spoke = False
         self.last_finished: dict | None = None
         self.last_error: str = ""
 
@@ -319,6 +321,11 @@ class VoiceHostClient:
         }
         if ear_channel in {"both", "left", "right"}:
             payload["earChannel"] = ear_channel
+        if self._ever_spoke:
+            # 某些语音驱动（如 NewAISound）在音频缓冲尚未排空时就会先回调 finished，
+            # 新播报前显式发一次 cancel 防止同一语音库新旧两句叠声。
+            self._send({"type": "cancel"})
+        self._ever_spoke = True
         ok = self._send(payload)
         if not ok:
             with self._lock:
@@ -469,6 +476,12 @@ class VoiceRouter:
         driver, voice_id = self._resolve_target(language)
         out_dev = self._device_getter() or "default"
         ear_ch = ear_override or (self._ear_getter() or "both")
+        target_key = (driver, out_dev)
+        # 绝不允许两个不同语音宿主同时发声：切到新驱动/新声卡播报前先打断池中其他所有语音宿主！
+        with self._lock:
+            other_clients = [c for k, c in self._pool.items() if k != target_key]
+        for other in other_clients:
+            other.cancel()
         client = self._get_or_create_client(driver, out_dev, ear_ch)
         return client.speak_if_ready(
             text, voice=voice_id, rate=rate, pitch=pitch, volume=volume,

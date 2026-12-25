@@ -25,9 +25,20 @@ if str(_THIS_DIR.parent) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR.parent))
 
 from sidecar.asr import TextDeduplicator, create_asr, is_non_speech_hallucination
+from sidecar.audio_player import BuiltinAccompanimentPlayer
 from sidecar.config import DEFAULT_MODEL_DIR, HEARTBEAT_SECONDS, SAMPLE_RATE, STEP_SECONDS, WINDOW_SECONDS
 from sidecar.downloader import ModelDownloader
-from sidecar.lyrics_service import fetch_online_lyrics, resolve_acr_matches_to_lyrics, search_online_lyrics
+from sidecar.lx_source import LxSourceManager, find_node_executable
+from sidecar.lyrics_service import (
+    build_lx_music_info,
+    fast_bridge_candidates,
+    fetch_lyrics_with_accompaniment_fallback,
+    fetch_online_lyrics,
+    normalize_sources,
+    resolve_acr_matches_to_lyrics,
+    resolve_direct_fallback_audio_url,
+    search_online_lyrics,
+)
 from sidecar.models import ModelStore
 from sidecar.protocol import EventWriter
 from sidecar.runtime_manager import clear_wheel_cache, install_profile, plan_smart_deployment, runtime_status
@@ -97,8 +108,15 @@ class SidecarServer:
         self._align_cancel = threading.Event()
         self._align_lock = threading.Lock()
 
-        # Windows SMTC 伴奏同步
+        # Windows SMTC 伴奏同步 & LX Music 自定义音源 + 内置伴奏播放器
         self._smtc = SmtcSyncWatcher(self._on_smtc_update)
+        self._lx = LxSourceManager()
+        self._play_acc_gen = 0
+        self._play_acc_lock = threading.Lock()
+        self._player = BuiltinAccompanimentPlayer(
+            on_timeline=self._on_builtin_timeline,
+            on_state=self._on_builtin_player_state,
+        )
 
         self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, name="SidecarHeartbeat", daemon=True)
         self._heartbeat_thread.start()
@@ -115,7 +133,15 @@ class SidecarServer:
             )
 
     def _on_smtc_update(self, payload: dict) -> None:
+        if self._player.is_active:
+            return
         self.writer.send("mediaTimeline", session=self._session_id, **payload)
+
+    def _on_builtin_timeline(self, payload: dict) -> None:
+        self.writer.send("mediaTimeline", session=self._session_id, **payload)
+
+    def _on_builtin_player_state(self, payload: dict) -> None:
+        self.writer.send("accompanimentState", session=self._session_id, **payload)
 
     def _unload_asr(self) -> None:
         with self._asr_lock:
@@ -260,6 +286,8 @@ class SidecarServer:
         min_new_samples = int(SAMPLE_RATE * 0.10)
         vad = self._get_vad()
         last_written = 0
+        last_voice_at = time.monotonic()
+        dedup_cleared_on_silence = False
         next_deadline = time.monotonic() + STEP_SECONDS
         while not self._worker_stop.is_set() and not self._shutdown.is_set() and session_id == self._session_id:
             wait_s = next_deadline - time.monotonic()
@@ -279,8 +307,17 @@ class SidecarServer:
                 window = self._buffer.copy()
                 last_written = written
             if not vad.is_voice_active(window[-int(SAMPLE_RATE * 0.45):]):
+                if not dedup_cleared_on_silence and (time.monotonic() - last_voice_at) >= 0.75:
+                    self._dedup.reset()
+                    keep_tail = int(SAMPLE_RATE * 0.15)
+                    with self._buffer_lock:
+                        if self._buffer is not None and self._buffer.size > keep_tail:
+                            self._buffer = self._buffer[-keep_tail:]
+                    dedup_cleared_on_silence = True
                 next_deadline = time.monotonic() + 0.12
                 continue
+            last_voice_at = time.monotonic()
+            dedup_cleared_on_silence = False
             asr = self._asr
             if asr is None:
                 break
@@ -612,9 +649,10 @@ class SidecarServer:
                     text=text or acr_matches[0].title, message=f"{stage_label}，正在拉取并校对 LRC 歌词…",
                 )
 
-                acr_items = resolve_acr_matches_to_lyrics(acr_matches, target_duration=target_dur, limit=5) if acr_matches else []
+                allow_online = bool(self._sing_config.get("allowOnlineLyrics", True))
+                acr_items = resolve_acr_matches_to_lyrics(acr_matches, target_duration=target_dur, limit=5) if (allow_online and acr_matches) else []
                 asr_items = []
-                if text:
+                if allow_online and text:
                     search_lang = "yue" if (res and res.language == "yue") or req_lang == "yue" else "zh"
                     asr_items = search_online_lyrics(text, limit=6, language=search_lang, target_duration=target_dur)
 
@@ -649,6 +687,8 @@ class SidecarServer:
             self._shutdown.set()
             self._align_cancel.set()
             self._smtc.stop()
+            self._player.close()
+            self._lx.close()
             self._stop_sing_search(run_asr=False)
             self._stop_input_test(run_asr=False)
             self._stop_following(notify=False)
@@ -726,6 +766,14 @@ class SidecarServer:
             self._context_text = str(cmd.get("context") or "")
             return True
 
+        if action == "resetDedup":
+            self._dedup.reset()
+            if bool(cmd.get("clearBuffer", False)):
+                import numpy as np
+                with self._buffer_lock:
+                    self._buffer = np.zeros(0, dtype=np.float32)
+            return True
+
         if action == "configure":
             cfg = cmd.get("config") or {}
             if "language" in cfg:
@@ -782,9 +830,21 @@ class SidecarServer:
             query = str(cmd.get("query", "")).strip()
             limit = int(cmd.get("limit", 6) or 6)
             target_dur = float(cmd.get("mediaDuration") or 0.0)
+            accompaniment_only = bool(cmd.get("accompanimentOnly", False))
+            sources = cmd.get("sources")
+            if isinstance(sources, str):
+                sources = [s.strip() for s in sources.split(",") if s.strip()]
+            elif not isinstance(sources, list):
+                sources = None
             def work():
                 try:
-                    items = search_online_lyrics(query, limit=limit, target_duration=target_dur)
+                    items = search_online_lyrics(
+                        query,
+                        limit=limit,
+                        target_duration=target_dur,
+                        sources=sources,
+                        accompaniment_only=accompaniment_only,
+                    )
                     self.writer.send("lyricsSearchResult", request_id=req_id, query=query, items=items, error="")
                 except Exception as exc:
                     self.writer.send("lyricsSearchResult", request_id=req_id, query=query, items=[], error=str(exc))
@@ -796,9 +856,27 @@ class SidecarServer:
             title = str(cmd.get("title", ""))
             artist = str(cmd.get("artist", ""))
             existing = str(cmd.get("lyricsText", ""))
+            pref_raw = str(cmd.get("preferredPlatform") or "").strip()
+            locked_sources = normalize_sources([pref_raw]) if pref_raw else None
             def work():
                 try:
-                    lrc = fetch_online_lyrics(song_id, existing_lyrics=existing)
+                    eff_sid = song_id
+                    # 若用户指定了单一平台，严格仅从该平台拉取歌词（即使选中的条目原属于其他平台）
+                    if locked_sources and not song_id.startswith(f"{locked_sources[0]}:"):
+                        eff_sid = ""
+                    lrc = fetch_lyrics_with_accompaniment_fallback(
+                        eff_sid, title=title, artist=artist, existing_lyrics=existing, sources=locked_sources,
+                    )
+                    if not lrc:
+                        if locked_sources:
+                            plat, minfo = build_lx_music_info(
+                                eff_sid or f"{locked_sources[0]}:", title, artist
+                            )
+                        else:
+                            plat, minfo = build_lx_music_info(song_id, title, artist)
+                        lx_res = self._lx.resolve_lyric(plat, minfo)
+                        if lx_res.get("ok") and lx_res.get("lyric"):
+                            lrc = str(lx_res["lyric"])
                     self.writer.send(
                         "lyricsFetched", request_id=req_id,
                         songId=song_id, title=title, artist=artist,
@@ -812,6 +890,336 @@ class SidecarServer:
                         lyricsText="", ok=False, error=str(exc),
                     )
             threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxListSources":
+            def work():
+                try:
+                    self.writer.send(
+                        "lxSources",
+                        request_id=req_id,
+                        ok=True,
+                        sources=self._lx.list_sources(),
+                        trackedRepos=self._lx.get_tracked_repos(),
+                        nodeAvailable=bool(find_node_executable()),
+                    )
+                except Exception as exc:
+                    self.writer.send("lxSources", request_id=req_id, ok=False, sources=[], error=str(exc))
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxSyncRepo":
+            repo_url = str(cmd.get("repoUrl", "")).strip()
+            def work():
+                try:
+                    res = self._lx.sync_repo(
+                        repo_url,
+                        on_progress=lambda msg: self.writer.send("lxRepoProgress", request_id=req_id, message=msg),
+                    )
+                    self.writer.send(
+                        "lxRepoSynced",
+                        request_id=req_id,
+                        ok=bool(res.get("ok")),
+                        message=str(res.get("message") or ""),
+                        sources=res.get("sources") or self._lx.list_sources(),
+                        trackedRepos=self._lx.get_tracked_repos(),
+                    )
+                except Exception as exc:
+                    self.writer.send(
+                        "lxRepoSynced",
+                        request_id=req_id,
+                        ok=False,
+                        message=f"追踪同步仓库失败：{exc}",
+                        sources=self._lx.list_sources(),
+                        trackedRepos=self._lx.get_tracked_repos(),
+                    )
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxUpdateAll":
+            def work():
+                try:
+                    res = self._lx.update_all(
+                        on_progress=lambda msg: self.writer.send("lxRepoProgress", request_id=req_id, message=msg),
+                    )
+                    self.writer.send(
+                        "lxRepoSynced",
+                        request_id=req_id,
+                        ok=bool(res.get("ok")),
+                        message=str(res.get("message") or ""),
+                        sources=res.get("sources") or self._lx.list_sources(),
+                        trackedRepos=self._lx.get_tracked_repos(),
+                    )
+                except Exception as exc:
+                    self.writer.send(
+                        "lxRepoSynced",
+                        request_id=req_id,
+                        ok=False,
+                        message=f"检查全部更新失败：{exc}",
+                        sources=self._lx.list_sources(),
+                        trackedRepos=self._lx.get_tracked_repos(),
+                    )
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxImportFile":
+            file_path = str(cmd.get("filePath", "")).strip()
+            update_url = str(cmd.get("updateUrl", "")).strip()
+            def work():
+                try:
+                    entry = self._lx.import_file(file_path, update_url=update_url)
+                    ok = bool(entry.get("init_ok"))
+                    msg = (
+                        f"已导入并启用 LX 音源「{entry['name']}」（版本 {entry['version']}）"
+                        if ok else f"已导入「{entry['name']}」，但初始化校验失败：{entry.get('last_error') or '未知错误'}"
+                    )
+                    self.writer.send(
+                        "lxSourceResult", request_id=req_id, action="importFile",
+                        ok=ok, message=msg, entry=entry, sources=self._lx.list_sources(),
+                    )
+                except Exception as exc:
+                    self.writer.send(
+                        "lxSourceResult", request_id=req_id, action="importFile",
+                        ok=False, message=f"导入音源文件失败：{exc}", sources=self._lx.list_sources(),
+                    )
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxImportUrl":
+            url = str(cmd.get("url", "")).strip()
+            def work():
+                try:
+                    entry = self._lx.import_url(url)
+                    ok = bool(entry.get("init_ok"))
+                    msg = (
+                        f"已从在线地址导入 LX 音源「{entry['name']}」（版本 {entry['version']}）"
+                        if ok else f"已下载「{entry['name']}」，但初始化校验失败：{entry.get('last_error') or '未知错误'}"
+                    )
+                    self.writer.send(
+                        "lxSourceResult", request_id=req_id, action="importUrl",
+                        ok=ok, message=msg, entry=entry, sources=self._lx.list_sources(),
+                    )
+                except Exception as exc:
+                    self.writer.send(
+                        "lxSourceResult", request_id=req_id, action="importUrl",
+                        ok=False, message=f"在线导入音源失败：{exc}", sources=self._lx.list_sources(),
+                    )
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxUpdateSource":
+            source_id = str(cmd.get("sourceId", "")).strip()
+            def work():
+                try:
+                    entry = self._lx.update_source(source_id)
+                    ok = bool(entry.get("init_ok"))
+                    changed = bool(entry.get("changed"))
+                    if ok:
+                        msg = (
+                            f"LX 音源「{entry['name']}」已更新到版本 {entry['version']}"
+                            if changed else f"LX 音源「{entry['name']}」已是最新版本（{entry['version']}）"
+                        )
+                    else:
+                        msg = f"更新后校验失败：{entry.get('last_error') or '未知错误'}"
+                    self.writer.send(
+                        "lxSourceResult", request_id=req_id, action="update",
+                        ok=ok, message=msg, entry=entry, sources=self._lx.list_sources(),
+                    )
+                except Exception as exc:
+                    self.writer.send(
+                        "lxSourceResult", request_id=req_id, action="update",
+                        ok=False, message=f"在线更新失败：{exc}", sources=self._lx.list_sources(),
+                    )
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "lxSetEnabled":
+            source_id = str(cmd.get("sourceId", "")).strip()
+            enabled = bool(cmd.get("enabled", True))
+            sources = self._lx.set_enabled(source_id, enabled)
+            self.writer.send("lxSources", request_id=req_id, ok=True, sources=sources, nodeAvailable=bool(find_node_executable()))
+            return True
+
+        if action == "lxRemoveSource":
+            source_id = str(cmd.get("sourceId", "")).strip()
+            sources = self._lx.remove_source(source_id)
+            self.writer.send("lxSources", request_id=req_id, ok=True, sources=sources, nodeAvailable=bool(find_node_executable()))
+            return True
+
+        if action == "lxTestSource":
+            source_id = str(cmd.get("sourceId", "")).strip()
+            def work():
+                res = self._lx.test_source(source_id)
+                entry = res.get("entry") or {}
+                ok = bool(res.get("ok"))
+                msg = (
+                    f"音源「{entry.get('name', '')}」校验通过，支持平台：{', '.join((entry.get('sources') or {}).keys()) or '默认'}"
+                    if ok else f"音源校验失败：{res.get('error') or '未知错误'}"
+                )
+                self.writer.send(
+                    "lxSourceResult", request_id=req_id, action="test",
+                    ok=ok, message=msg, entry=entry, sources=self._lx.list_sources(),
+                )
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "playAccompaniment":
+            song_id = str(cmd.get("songId", "")).strip()
+            title = str(cmd.get("title", "")).strip()
+            artist = str(cmd.get("artist", "")).strip()
+            album = str(cmd.get("album", "")).strip()
+            duration = float(cmd.get("duration") or 0.0)
+            audio_url = str(cmd.get("audioUrl", "")).strip()
+            source_id = str(cmd.get("sourceId", "")).strip()
+            pref_raw = str(cmd.get("preferredPlatform") or "").strip()
+            locked_plat = normalize_sources([pref_raw])[0] if pref_raw else ""
+            with self._play_acc_lock:
+                self._play_acc_gen += 1
+                my_gen = self._play_acc_gen
+            self._player.stop_silent()
+            def _is_stale() -> bool:
+                with self._play_acc_lock:
+                    return my_gen != self._play_acc_gen
+            def work():
+                try:
+                    if _is_stale():
+                        return
+                    if audio_url and os.path.isfile(audio_url):
+                        self._player.play_file(audio_url, title=title, expected_duration=duration)
+                        return
+                    if audio_url and audio_url.startswith(("http://", "https://")):
+                        self._player.play_url(audio_url, title=title, expected_duration=duration)
+                        return
+
+                    candidates_to_try: list[tuple[str, str, str, float, str]] = []
+                    if locked_plat:
+                        # 用户显式指定了单一平台：严格仅从该平台获取音频，不跨平台串源！
+                        if song_id.startswith(f"{locked_plat}:"):
+                            candidates_to_try.append((song_id, title, artist, duration, album))
+                        else:
+                            for bh in fast_bridge_candidates(title, artist, target_duration=duration, platforms=(locked_plat,)):
+                                candidates_to_try.append((bh.song_id, bh.title or title, bh.artist or artist, bh.duration or duration, bh.album or album))
+                    else:
+                        if song_id and not song_id.startswith(("local:", "lrclib:")):
+                            candidates_to_try.append((song_id, title, artist, duration, album))
+                        else:
+                            # 本地缓存曲目：毫秒级并行元信息桥接（严格过滤 DJ/试听/时长不匹配）
+                            for bh in fast_bridge_candidates(title, artist, target_duration=duration):
+                                candidates_to_try.append((bh.song_id, bh.title or title, bh.artist or artist, bh.duration or duration, bh.album or album))
+
+                    bad_source_ids: set[str] = set()
+
+                    def _attempt_play(cand_list: list[tuple[str, str, str, float, str]], idx: int = 0) -> None:
+                        if _is_stale():
+                            return
+                        lx_err = ""
+                        for ci in range(idx, len(cand_list)):
+                            c_sid, c_title, c_artist, c_dur, c_album = cand_list[ci]
+                            if _is_stale():
+                                return
+                            plat, minfo = build_lx_music_info(c_sid, c_title, c_artist, duration=c_dur, album=c_album)
+                            if plat not in ("tx", "wy", "kg", "kw", "mg"):
+                                continue
+                            lx_res = self._lx.resolve_music_url(
+                                plat,
+                                minfo,
+                                source_id=source_id,
+                                verify_playable=True,
+                                expected_duration=c_dur,
+                                exclude_source_ids=bad_source_ids if bad_source_ids else None,
+                            )
+                            if lx_res.get("ok") and lx_res.get("url"):
+                                play_url = str(lx_res["url"])
+                                used_sid = str(lx_res.get("source_id") or "")
+                                used_q = str(lx_res.get("quality") or "")
+
+                                def _on_dur_mismatch(actual_d: float, expect_d: float, _plat=plat, _c_sid=c_sid, _used=used_sid, _ci=ci):
+                                    if _is_stale():
+                                        return
+                                    if _used:
+                                        bad_source_ids.add(_used)
+                                        self._lx.penalize_source(
+                                            _used,
+                                            delta=-10,
+                                            reason=f"时长不匹配（实测 {actual_d:.0f}s vs 预期 {expect_d:.0f}s）",
+                                        )
+                                    self._lx.invalidate_url_cache(_plat, _c_sid.split(":", 1)[1] if ":" in _c_sid else _c_sid)
+                                    # 同一曲目剔除错版源后再试，或切到下一候选项
+                                    _attempt_play(cand_list, _ci)
+
+                                self._player.play_url(
+                                    play_url,
+                                    title=c_title or title,
+                                    expected_duration=c_dur,
+                                    total_bytes=int(lx_res.get("total_bytes") or 0),
+                                    content_type=str(lx_res.get("content_type") or ""),
+                                    cache_key=f"{c_sid}:{used_q}:{used_sid}",
+                                    on_mismatch=_on_dur_mismatch,
+                                )
+                                return
+                            lx_err = str(lx_res.get("error") or lx_err)
+
+                        # 未锁定单平台且原始平台全部解析失败时，按防 DJ 桥接自动尝试其余平台一次
+                        if not locked_plat and idx == 0 and len(cand_list) == 1 and song_id and not song_id.startswith("local:"):
+                            orig_plat = song_id.split(":", 1)[0]
+                            others = tuple(p for p in ("qqmusic", "netease", "kuwo", "kugou", "migu") if p != orig_plat)
+                            extra = [
+                                (bh.song_id, bh.title or title, bh.artist or artist, bh.duration or duration, bh.album or album)
+                                for bh in fast_bridge_candidates(title, artist, target_duration=duration, platforms=others)
+                            ]
+                            if extra and not _is_stale():
+                                _attempt_play(cand_list + extra, 1)
+                                return
+
+                        # 免登录兜底（若锁定了非网易云平台则不跨平台兜底网易云）
+                        if not locked_plat or locked_plat == "netease":
+                            for c_sid, c_title, _, c_dur, _ in cand_list:
+                                if _is_stale():
+                                    return
+                                fb_url = resolve_direct_fallback_audio_url(c_sid)
+                                if fb_url:
+                                    self._player.play_url(fb_url, title=c_title or title, expected_duration=c_dur, cache_key=f"direct:{c_sid}")
+                                    return
+
+                        if not _is_stale():
+                            hint = lx_err or "未找到完整可播放的音频地址；请检查 LX 音源或更换平台"
+                            self.writer.send("accompanimentState", request_id=req_id, status="error", ok=False, message=hint, title=title)
+
+                    _attempt_play(candidates_to_try, 0)
+                except Exception as exc:
+                    if not _is_stale():
+                        self.writer.send("accompanimentState", request_id=req_id, status="error", ok=False, message=f"播放失败：{exc}", title=title)
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        if action == "pauseAccompaniment":
+            self._player.pause()
+            return True
+
+        if action == "resumeAccompaniment":
+            self._player.resume()
+            return True
+
+        if action == "toggleAccompaniment":
+            self._player.toggle_pause()
+            return True
+
+        if action == "stopAccompaniment":
+            with self._play_acc_lock:
+                self._play_acc_gen += 1
+            self._player.stop()
+            return True
+
+        if action == "seekAccompaniment":
+            self._player.seek(float(cmd.get("position") or 0.0))
+            return True
+
+        if action == "seekRelativeAccompaniment":
+            self._player.seek_relative(float(cmd.get("delta") or 0.0))
+            return True
+
+        if action == "setAccompanimentVolume":
+            self._player.set_volume(int(cmd.get("volume", 85)))
             return True
 
         if action == "startMediaSync":

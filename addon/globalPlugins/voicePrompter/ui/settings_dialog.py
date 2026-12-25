@@ -59,9 +59,9 @@ def _nearest_float_index(values: tuple[float, ...], current: float) -> int:
     return min(range(len(values)), key=lambda i: abs(values[i] - float(current)))
 
 
-MARGIN_VALUES = (0.2, 0.5, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0)
-MIN_LA_VALUES = (0.8, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.5, 4.0)
-MAX_LA_VALUES = (2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
+MARGIN_VALUES = (0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 2.5, 3.0)
+MIN_LA_VALUES = (0.8, 1.0, 1.2, 1.4, 1.8, 2.2, 2.6, 3.0, 3.5, 4.0)
+MAX_LA_VALUES = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0)
 INTERLUDE_VALUES = (4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0, 20.0)
 STALL_WAIT_VALUES = (1.2, 1.5, 1.8, 2.0, 2.5, 3.0, 4.0)
 
@@ -81,7 +81,11 @@ class SettingsDialog(wx.Dialog):
         self._synth_labels = ["（跟随当前 NVDA 语音接口）"] + [f"{s.label} ({s.identifier})" for s in self._synths]
         self._voice_cache: dict[str, list] = {}
         self._driver_profiles: dict[str, dict] = settings.get_voice_driver_profiles()
-        self._vcmd_ctrls: dict[str, wx.TextCtrl] = {}
+        self._vcmd_entries: list[tuple[str, str]] = []
+        self._vcmd_values: dict[str, list[str]] = {}
+        self._vcmd_defaults: dict[str, list[str]] = {}
+        self._vcmd_selected_key: str = ""
+        self._vcmd_updating: bool = False
         self._wasapi_devices: list[dict] = []
         self._asio_drivers: list[dict] = []
         self._output_devices: list[dict] = [{"id": "default", "name": "跟随 NVDA 默认输出设备"}]
@@ -214,13 +218,13 @@ class SettingsDialog(wx.Dialog):
         helper = guiHelper.BoxSizerHelper(page, orientation=wx.VERTICAL)
 
         self.margin_choice = self._add_float_choice(
-            helper, "念完提词后的吸气反应余量(&A)：", MARGIN_VALUES, settings.get("lookaheadMarginSeconds"), 1.0,
+            helper, "念完提词后的吸气反应余量(&A)：", MARGIN_VALUES, settings.get("lookaheadMarginSeconds"), 0.2,
         )
         self.min_la_choice = self._add_float_choice(
-            helper, "最短提前量(&I)：", MIN_LA_VALUES, settings.get("minLookaheadSeconds"), 1.8,
+            helper, "最短提前量(&I)：", MIN_LA_VALUES, settings.get("minLookaheadSeconds"), 0.8,
         )
         self.max_la_choice = self._add_float_choice(
-            helper, "最长提前量(&X)：", MAX_LA_VALUES, settings.get("maxLookaheadSeconds"), 5.0,
+            helper, "最长提前量(&X)：", MAX_LA_VALUES, settings.get("maxLookaheadSeconds"), 2.0,
         )
         self.interlude_choice = self._add_float_choice(
             helper, "长间奏判定间隔(&G)：", INTERLUDE_VALUES, settings.get("interludeThresholdSeconds"), 7.0,
@@ -338,18 +342,26 @@ class SettingsDialog(wx.Dialog):
         _set_a11y_name(vol_spin, vol_label)
 
         preview_btn = helper.addItem(wx.Button(box.GetStaticBox(), label=f"试听{prefix}提词语音"))
+        default_rate = int(settings.DEFAULTS["promptRateYue"] if lang == "yue" else settings.DEFAULTS["promptRate"])
+        default_pitch = int(settings.DEFAULTS["promptPitchYue"] if lang == "yue" else settings.DEFAULTS["promptPitch"])
+        default_volume = int(settings.DEFAULTS["promptVolumeYue"] if lang == "yue" else settings.DEFAULTS["promptVolume"])
         controls = {
             "lang": lang,
             "driver": driver_choice,
             "current_driver": cur_driver,
             "voice": voice_choice,
             "voice_ids": [""],
+            "voices_loaded_for": "",
             "pending_voice": cur_voice,
             "rate": rate_spin,
             "pitch": pitch_spin,
             "volume": vol_spin,
+            "default_rate": default_rate,
+            "default_pitch": default_pitch,
+            "default_volume": default_volume,
+            "_updating": False,
         }
-        if cur_driver and settings.get_voice_driver_profile(cur_driver, lang=lang, profiles=self._driver_profiles) is None:
+        if cur_driver:
             settings.set_voice_driver_profile_in_map(
                 self._driver_profiles,
                 cur_driver,
@@ -360,22 +372,60 @@ class SettingsDialog(wx.Dialog):
                 lang=lang,
             )
         driver_choice.Bind(wx.EVT_CHOICE, lambda _e, c=controls: self._on_driver_changed(c))
+        voice_choice.Bind(wx.EVT_CHOICE, lambda _e, c=controls: self._on_voice_param_changed(c))
+        for spin in (rate_spin, pitch_spin, vol_spin):
+            spin.Bind(wx.EVT_SPINCTRL, lambda _e, c=controls: self._on_voice_param_changed(c))
+            spin.Bind(wx.EVT_TEXT, lambda e, c=controls: self._on_spin_text(e, c))
+            spin.Bind(wx.EVT_KILL_FOCUS, lambda e, c=controls: (self._on_voice_param_changed(c), e.Skip()))
         preview_btn.Bind(wx.EVT_BUTTON, lambda _e, c=controls: self._preview_voice(c))
         return controls
+
+    def _on_spin_text(self, event, controls: dict) -> None:
+        txt = (event.GetString() if hasattr(event, "GetString") else "").strip()
+        if txt.isdigit():
+            self._on_voice_param_changed(controls)
+        event.Skip()
+
+    @staticmethod
+    def _read_spin_int(spin, fallback: int) -> int:
+        try:
+            return max(0, min(100, int(spin.GetValue())))
+        except Exception:
+            return max(0, min(100, int(fallback)))
+
+    def _resolve_control_voice_id(self, controls: dict, driver: str) -> str:
+        if not driver:
+            return ""
+        if controls.get("voices_loaded_for") == driver:
+            sel_v = controls["voice"].GetSelection()
+            if 0 <= sel_v < len(controls["voice_ids"]) and controls["voice_ids"][sel_v]:
+                return str(controls["voice_ids"][sel_v])
+        return str(controls.get("pending_voice") or "")
+
+    def _on_voice_param_changed(self, controls: dict) -> None:
+        if self._closed or controls.get("_updating"):
+            return
+        drv = controls.get("current_driver", "")
+        if not drv:
+            return
+        if controls.get("voices_loaded_for") == drv:
+            sel_v = controls["voice"].GetSelection()
+            if 0 <= sel_v < len(controls["voice_ids"]) and controls["voice_ids"][sel_v]:
+                controls["pending_voice"] = str(controls["voice_ids"][sel_v])
+        self._snapshot_driver_profile(controls, driver_override=drv)
 
     def _snapshot_driver_profile(self, controls: dict, driver_override: str | None = None) -> None:
         drv = controls.get("current_driver", "") if driver_override is None else driver_override
         if not drv:
             return
-        sel_v = controls["voice"].GetSelection()
-        vid = controls["voice_ids"][sel_v] if 0 <= sel_v < len(controls["voice_ids"]) else controls.get("pending_voice", "")
+        vid = self._resolve_control_voice_id(controls, drv)
         settings.set_voice_driver_profile_in_map(
             self._driver_profiles,
             drv,
             voice=vid,
-            rate=int(controls["rate"].GetValue()),
-            pitch=int(controls["pitch"].GetValue()),
-            volume=int(controls["volume"].GetValue()),
+            rate=self._read_spin_int(controls["rate"], controls.get("default_rate", 58)),
+            pitch=self._read_spin_int(controls["pitch"], controls.get("default_pitch", 50)),
+            volume=self._read_spin_int(controls["volume"], controls.get("default_volume", 100)),
             lang=controls["lang"],
         )
 
@@ -385,14 +435,23 @@ class SettingsDialog(wx.Dialog):
         sel = controls["driver"].GetSelection()
         new_driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
         controls["current_driver"] = new_driver
+        controls["voices_loaded_for"] = ""
+        controls["voice_ids"] = [""]
         saved = settings.get_voice_driver_profile(new_driver, lang=controls["lang"], profiles=self._driver_profiles)
-        if saved:
-            controls["pending_voice"] = str(saved.get("voice") or "")
-            controls["rate"].SetValue(max(0, min(100, int(saved.get("rate", controls["rate"].GetValue())))))
-            controls["pitch"].SetValue(max(0, min(100, int(saved.get("pitch", controls["pitch"].GetValue())))))
-            controls["volume"].SetValue(max(0, min(100, int(saved.get("volume", controls["volume"].GetValue())))))
-        else:
-            controls["pending_voice"] = ""
+        controls["_updating"] = True
+        try:
+            if saved:
+                controls["pending_voice"] = str(saved.get("voice") or "")
+                controls["rate"].SetValue(max(0, min(100, int(saved.get("rate", controls["default_rate"])))))
+                controls["pitch"].SetValue(max(0, min(100, int(saved.get("pitch", controls["default_pitch"])))))
+                controls["volume"].SetValue(max(0, min(100, int(saved.get("volume", controls["default_volume"])))))
+            else:
+                controls["pending_voice"] = ""
+                controls["rate"].SetValue(int(controls["default_rate"]))
+                controls["pitch"].SetValue(int(controls["default_pitch"]))
+                controls["volume"].SetValue(int(controls["default_volume"]))
+        finally:
+            controls["_updating"] = False
         self._load_voices_for_controls(controls)
 
     def _refresh_language_choices(self) -> None:
@@ -411,13 +470,14 @@ class SettingsDialog(wx.Dialog):
     def _load_voices_for_controls(self, controls: dict) -> None:
         sel = controls["driver"].GetSelection()
         driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
+        controls["voices_loaded_for"] = ""
+        controls["voice_ids"] = [""]
         if not driver:
             controls["voice"].Set(["（跟随当前 NVDA 音色）"])
             controls["voice"].SetSelection(0)
-            controls["voice_ids"] = [""]
             return
         if driver in self._voice_cache:
-            self._apply_voice_list(controls, self._voice_cache[driver])
+            self._apply_voice_list(controls, driver, self._voice_cache[driver])
             return
         controls["voice"].Set(["（正在读取音色列表…）"])
         controls["voice"].SetSelection(0)
@@ -439,36 +499,41 @@ class SettingsDialog(wx.Dialog):
         sel = controls["driver"].GetSelection()
         cur_driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
         if cur_driver == driver:
-            self._apply_voice_list(controls, voices)
+            self._apply_voice_list(controls, driver, voices)
 
-    def _apply_voice_list(self, controls: dict, voices: list) -> None:
-        if not voices:
-            controls["voice"].Set(["（默认音色）"])
-            controls["voice"].SetSelection(0)
-            controls["voice_ids"] = [""]
-            return
-        ids = [v.voice for v in voices]
-        labels = [f"{v.label}" + (f" [{v.language}]" if v.language else "") for v in voices]
-        controls["voice_ids"] = ids
-        controls["voice"].Set(labels)
-        target = controls.get("pending_voice", "")
-        controls["voice"].SetSelection(ids.index(target) if target in ids else 0)
+    def _apply_voice_list(self, controls: dict, driver: str, voices: list) -> None:
+        controls["_updating"] = True
+        try:
+            if not voices:
+                controls["voice"].Set(["（默认音色）"])
+                controls["voice"].SetSelection(0)
+                controls["voice_ids"] = [""]
+                controls["voices_loaded_for"] = driver
+                return
+            ids = [v.voice for v in voices]
+            labels = [f"{v.label}" + (f" [{v.language}]" if v.language else "") for v in voices]
+            controls["voice_ids"] = ids
+            controls["voice"].Set(labels)
+            target = controls.get("pending_voice", "")
+            idx = ids.index(target) if target in ids else 0
+            controls["voice"].SetSelection(idx)
+            controls["pending_voice"] = ids[idx]
+            controls["voices_loaded_for"] = driver
+        finally:
+            controls["_updating"] = False
 
     def _preview_voice(self, controls: dict) -> None:
-        sel_d = controls["driver"].GetSelection()
-        driver = self._synth_ids[sel_d] if 0 <= sel_d < len(self._synth_ids) else ""
-        sel_v = controls["voice"].GetSelection()
-        voice_id = controls["voice_ids"][sel_v] if 0 <= sel_v < len(controls["voice_ids"]) else ""
-        ident = f"{driver}|{voice_id}" if (driver and voice_id) else ""
+        self._snapshot_driver_profile(controls)
+        ident = self._read_voice_ident(controls)
         sample = "你好，这是普通话独立提词语音试听。" if controls["lang"] == "zh" else "你好，呢个系粤语独立提词语音试听。"
         ear_sel = self.ear_choice.GetSelection()
         ear = self._ear_keys[ear_sel] if 0 <= ear_sel < len(self._ear_keys) else "both"
         self._ctrl.preview_voice(
             identifier=ident,
             text=sample,
-            rate=controls["rate"].GetValue(),
-            pitch=controls["pitch"].GetValue(),
-            volume=controls["volume"].GetValue(),
+            rate=self._read_spin_int(controls["rate"], controls.get("default_rate", 58)),
+            pitch=self._read_spin_int(controls["pitch"], controls.get("default_pitch", 50)),
+            volume=self._read_spin_int(controls["volume"], controls.get("default_volume", 100)),
             output_device=self._selected_output_device(),
             ear_channel=ear,
         )
@@ -539,81 +604,154 @@ class SettingsDialog(wx.Dialog):
         self.notebook.AddPage(page, "音频与识别")
         self._sync_backend_controls()
 
-    # ---------- Page 5: 自定义语音命令（直播免手控制） ----------
+    # ---------- Page 5: 自定义语音命令（精简列表 + 选中即改） ----------
     def _build_voice_commands_page(self) -> None:
-        page = wx.ScrolledWindow(self.notebook, style=wx.VSCROLL)
-        page.SetScrollRate(0, 16)
+        page = wx.Panel(self.notebook)
         helper = guiHelper.BoxSizerHelper(page, orientation=wx.VERTICAL)
 
         self.vcmd_enable_cb = helper.addItem(
-            wx.CheckBox(page, label="启用语音识别关键字命令（说出自定义关键字直接翻句、搜歌、切语种等）(&V)")
+            wx.CheckBox(page, label="启用语音识别关键字命令（用嘴控制翻句、播放器、搜歌与切语种）(&V)")
         )
         self.vcmd_enable_cb.SetValue(bool(settings.get("voiceCommandsEnabled")))
 
         self.vcmd_follow_cb = helper.addItem(
-            wx.CheckBox(page, label="允许在跟随或演唱过程中直接响应语音命令（直播推荐开启）(&F)")
+            wx.CheckBox(page, label="允许在跟随或演唱过程中直接响应语音命令(&F)")
         )
         self.vcmd_follow_cb.SetValue(bool(settings.get("voiceCommandsAllowWhileFollowing")))
 
         self.vcmd_prefix_ctrl = helper.addLabeledControl(
-            "可选全局防误触前缀（留空则直接说关键字；填写如“小提”后必须说“小提+关键字”才执行）(&P)：",
+            "全局防误触前缀（留空则直接说关键字；例如填“小提”后须说“小提+关键字”）(&P)：",
             wx.TextCtrl,
             value=str(settings.get("voiceCommandPrefix") or ""),
             size=(260, -1),
         )
         _set_a11y_name(self.vcmd_prefix_ctrl, "语音命令全局防误触前缀")
 
-        helper.addItem(
-            wx.StaticText(
-                page,
-                label="以下每条命令均可填入多个触发关键字（用中文或英文逗号分隔）；留空表示禁用该条语音命令：",
-            )
-        )
-
         custom_packs = list(self._ctrl.language_packs.custom_packs())
         effective = settings.get_effective_voice_commands(custom_packs)
-        self._vcmd_ctrls = {}
-        self._vcmd_defaults: dict[str, list[str]] = {k: list(v) for k, v in DEFAULT_VOICE_COMMANDS.items()}
-
-        for cmd_key, label in VOICE_COMMAND_LABELS:
-            phrases = effective.get(cmd_key, [])
-            ctrl = helper.addLabeledControl(
-                f"{label}：",
-                wx.TextCtrl,
-                value="，".join(phrases),
-                size=(420, -1),
-            )
-            _set_a11y_name(ctrl, f"语音命令 {label}")
-            self._vcmd_ctrls[cmd_key] = ctrl
-
+        self._vcmd_entries = list(VOICE_COMMAND_LABELS)
+        self._vcmd_defaults = {k: list(v) for k, v in DEFAULT_VOICE_COMMANDS.items()}
         for pack in custom_packs:
             cmd_key = f"lang_{pack.code}"
             default_cmds = list(pack.switch_commands) if pack.switch_commands else [f"切换到{pack.display_name}", f"切换{pack.display_name}"]
             self._vcmd_defaults[cmd_key] = default_cmds
-            phrases = effective.get(cmd_key, default_cmds)
-            lbl = f"切换到{pack.display_name}（扩展语言 {pack.code}）"
-            ctrl = helper.addLabeledControl(
-                f"{lbl}：",
-                wx.TextCtrl,
-                value="，".join(phrases),
-                size=(420, -1),
-            )
-            _set_a11y_name(ctrl, f"语音命令 {lbl}")
-            self._vcmd_ctrls[cmd_key] = ctrl
+            self._vcmd_entries.append((cmd_key, f"切换到{pack.display_name}（扩展语言 {pack.code}）"))
+        self._vcmd_values = {
+            key: list(effective.get(key, self._vcmd_defaults.get(key, [])))
+            for key, _lbl in self._vcmd_entries
+        }
 
-        reset_btn = helper.addItem(wx.Button(page, label="恢复默认语音命令关键字(&D)"))
-        reset_btn.Bind(wx.EVT_BUTTON, self._on_reset_voice_commands)
+        split_row = wx.BoxSizer(wx.HORIZONTAL)
+
+        left_col = wx.BoxSizer(wx.VERTICAL)
+        left_col.Add(wx.StaticText(page, label="语音命令列表（选择要查看或修改的命令）(&L)："), 0, wx.BOTTOM, 4)
+        self.vcmd_list = wx.ListBox(page, style=wx.LB_SINGLE, size=(360, 260))
+        _set_a11y_name(self.vcmd_list, "语音命令列表")
+        self.vcmd_list.Bind(wx.EVT_LISTBOX, self._on_vcmd_selected)
+        left_col.Add(self.vcmd_list, 1, wx.EXPAND)
+        split_row.Add(left_col, 3, wx.EXPAND | wx.RIGHT, 12)
+
+        right_col = wx.BoxSizer(wx.VERTICAL)
+        self.vcmd_current_label = wx.StaticText(page, label="当前命令：")
+        right_col.Add(self.vcmd_current_label, 0, wx.BOTTOM, 6)
+        right_col.Add(wx.StaticText(page, label="触发关键字（中英文逗号分隔，留空禁用）(&K)："), 0, wx.BOTTOM, 4)
+        self.vcmd_edit_ctrl = wx.TextCtrl(page, style=wx.TE_PROCESS_ENTER, size=(280, -1))
+        _set_a11y_name(self.vcmd_edit_ctrl, "当前选中语音命令触发关键字")
+        self.vcmd_edit_ctrl.Bind(wx.EVT_TEXT, self._on_vcmd_text_changed)
+        self.vcmd_edit_ctrl.Bind(wx.EVT_TEXT_ENTER, self._on_vcmd_apply_one)
+        right_col.Add(self.vcmd_edit_ctrl, 0, wx.EXPAND | wx.BOTTOM, 10)
+
+        edit_btns = wx.BoxSizer(wx.HORIZONTAL)
+        apply_one_btn = wx.Button(page, label="修改该项(&A)")
+        apply_one_btn.Bind(wx.EVT_BUTTON, self._on_vcmd_apply_one)
+        edit_btns.Add(apply_one_btn, 0, wx.RIGHT, 8)
+
+        reset_one_btn = wx.Button(page, label="恢复该项默认(&R)")
+        reset_one_btn.Bind(wx.EVT_BUTTON, self._on_reset_one_voice_command)
+        edit_btns.Add(reset_one_btn, 0)
+        right_col.Add(edit_btns, 0, wx.BOTTOM, 12)
+
+        reset_all_btn = wx.Button(page, label="恢复全部默认命令(&D)")
+        reset_all_btn.Bind(wx.EVT_BUTTON, self._on_reset_voice_commands)
+        right_col.Add(reset_all_btn, 0)
+        split_row.Add(right_col, 2, wx.EXPAND)
+
+        helper.addItem(split_row, proportion=1, flag=wx.EXPAND)
 
         outer = wx.BoxSizer(wx.VERTICAL)
         outer.Add(helper.sizer, 1, wx.EXPAND | wx.ALL, 12)
         page.SetSizer(outer)
         self.notebook.AddPage(page, "语音命令")
+        self._refresh_vcmd_list(select_idx=0)
+
+    def _format_vcmd_row(self, key: str, label: str) -> str:
+        phrases = self._vcmd_values.get(key, [])
+        val_txt = "，".join(phrases) if phrases else "（已禁用）"
+        return f"{label}：{val_txt}"
+
+    def _refresh_vcmd_list(self, select_idx: int = 0) -> None:
+        self.vcmd_list.Clear()
+        for key, label in self._vcmd_entries:
+            self.vcmd_list.Append(self._format_vcmd_row(key, label))
+        if self._vcmd_entries:
+            idx = max(0, min(len(self._vcmd_entries) - 1, select_idx))
+            self.vcmd_list.SetSelection(idx)
+            self._load_vcmd_into_editor(idx)
+
+    def _load_vcmd_into_editor(self, idx: int) -> None:
+        if not (0 <= idx < len(self._vcmd_entries)):
+            return
+        key, label = self._vcmd_entries[idx]
+        self._vcmd_selected_key = key
+        self.vcmd_current_label.SetLabel(f"当前命令：{label}")
+        self._vcmd_updating = True
+        try:
+            self.vcmd_edit_ctrl.SetValue("，".join(self._vcmd_values.get(key, [])))
+        finally:
+            self._vcmd_updating = False
+
+    def _commit_current_vcmd(self) -> None:
+        if self._vcmd_updating or not self._vcmd_selected_key:
+            return
+        key = self._vcmd_selected_key
+        phrases = settings.parse_keyword_string(self.vcmd_edit_ctrl.GetValue())
+        self._vcmd_values[key] = phrases
+        for idx, (k, lbl) in enumerate(self._vcmd_entries):
+            if k == key:
+                self.vcmd_list.SetString(idx, self._format_vcmd_row(k, lbl))
+                break
+
+    def _on_vcmd_selected(self, _event) -> None:
+        sel = self.vcmd_list.GetSelection()
+        if sel != wx.NOT_FOUND:
+            self._load_vcmd_into_editor(sel)
+
+    def _on_vcmd_text_changed(self, _event) -> None:
+        self._commit_current_vcmd()
+
+    def _on_vcmd_apply_one(self, _event) -> None:
+        self._commit_current_vcmd()
+        self._ctrl.announce("已更新当前语音命令，点击保存并应用后生效")
+
+    def _on_reset_one_voice_command(self, _event) -> None:
+        key = self._vcmd_selected_key
+        if not key:
+            return
+        self._vcmd_values[key] = list(self._vcmd_defaults.get(key, []))
+        sel = self.vcmd_list.GetSelection()
+        if sel != wx.NOT_FOUND:
+            self._load_vcmd_into_editor(sel)
+            lbl = self._vcmd_entries[sel][1]
+            self.vcmd_list.SetString(sel, self._format_vcmd_row(key, lbl))
+        self._ctrl.announce("已恢复当前命令的默认关键字")
 
     def _on_reset_voice_commands(self, _event) -> None:
         self.vcmd_prefix_ctrl.SetValue("")
-        for key, ctrl in self._vcmd_ctrls.items():
-            ctrl.SetValue("，".join(self._vcmd_defaults.get(key, [])))
-        self._ctrl.announce("已恢复默认语音命令关键字，点击保存后生效")
+        for key, _lbl in self._vcmd_entries:
+            self._vcmd_values[key] = list(self._vcmd_defaults.get(key, []))
+        sel = max(0, self.vcmd_list.GetSelection())
+        self._refresh_vcmd_list(select_idx=sel)
+        self._ctrl.announce("已恢复全部默认语音命令关键字，点击保存后生效")
 
     def _browse_dir(self, ctrl: wx.TextCtrl, title: str) -> None:
         start = ctrl.GetValue().strip() or ""
@@ -695,9 +833,10 @@ class SettingsDialog(wx.Dialog):
     def _read_voice_ident(self, controls: dict) -> str:
         sel_d = controls["driver"].GetSelection()
         driver = self._synth_ids[sel_d] if 0 <= sel_d < len(self._synth_ids) else ""
-        sel_v = controls["voice"].GetSelection()
-        vid = controls["voice_ids"][sel_v] if 0 <= sel_v < len(controls["voice_ids"]) else ""
-        return f"{driver}|{vid}" if (driver and vid) else ""
+        if not driver:
+            return ""
+        vid = self._resolve_control_voice_id(controls, driver)
+        return f"{driver}|{vid}"
 
     @staticmethod
     def _pick_key(choice: wx.Choice, keys: list[str], fallback: str) -> str:
@@ -718,9 +857,10 @@ class SettingsDialog(wx.Dialog):
 
         self._snapshot_driver_profile(self.zh_controls)
         self._snapshot_driver_profile(self.yue_controls)
+        self._commit_current_vcmd()
         vcmd_map = {
-            key: settings.parse_keyword_string(ctrl.GetValue())
-            for key, ctrl in self._vcmd_ctrls.items()
+            key: list(self._vcmd_values.get(key, []))
+            for key, _lbl in self._vcmd_entries
         }
 
         new_values = {

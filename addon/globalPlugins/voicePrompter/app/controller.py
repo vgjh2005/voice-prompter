@@ -45,6 +45,14 @@ from ..core.matcher import HybridMatcher
 from ..core.phonetics import sync_custom_language_packs
 from ..core.rate import SpeakingRateFollower
 from ..core.scheduler import LookaheadScheduler, SpeechDurationEstimator, format_prompt_text
+from ..core.speech_arbiter import (
+    PRIORITY_COMMAND_ACK,
+    PRIORITY_LYRIC_CUE,
+    PRIORITY_STALL_REMIND,
+    PRIORITY_STATUS,
+    SpeechArbiter,
+    SpeechTask,
+)
 from ..core.state import AppStateStore
 from ..services.clipboard import ClipboardMonitor
 from ..services.lyrics_cache import LocalLyricsLibrary, SongCandidate
@@ -82,6 +90,7 @@ class PrompterController:
         self.rate_follower = SpeakingRateFollower()
         self.duration_estimator = SpeechDurationEstimator()
         self.scheduler = LookaheadScheduler(self.duration_estimator)
+        self.speech_arbiter = SpeechArbiter()
         self.lyrics_library = LocalLyricsLibrary(settings.get("lyricsDirectory"))
 
         # 共享独立语音宿主池（按 driver + output_device 复用单进程，异步预热、近 0ms 发声；支持任意扩展语言独立音色）
@@ -98,6 +107,7 @@ class PrompterController:
         self._request_id = 0
         self._last_sequence = 0
         self._sidecar_ready = False
+        self._loaded_asr_tier = ""
         self._last_heartbeat = 0.0
         self._restarts = 0
         self._awaiting_initial_prompt = False
@@ -130,11 +140,15 @@ class PrompterController:
         self._search_pending_deadline = 0.0
         self._search_notify_dialog = False
         self._pending_load_mode: str | None = None
+        self._loaded_song_platform: str = ""
+        self._pending_play_title: str = ""
+        self._builtin_playing: bool = False
 
         # 对话框弱引用与定时器跟踪
         self._settings_dialog = None
         self._center_dialog = None
         self._song_dialog = None
+        self._lx_dialog = None
         self._lang_dialog = None
         self._align_dialog = None
         self._modal_open = False
@@ -144,10 +158,12 @@ class PrompterController:
         # 会话与剪贴板
         cfg_dir = globalVars.appArgs.configPath or os.path.expanduser("~")
         self.session = SessionStore(os.path.join(str(cfg_dir), "voicePrompterV2-session.json"))
-        self._ui_timer = wx.Timer(gui.mainFrame)
-        self._clip_timer = wx.Timer(gui.mainFrame)
-        gui.mainFrame.Bind(wx.EVT_TIMER, self._on_tick, self._ui_timer)
-        gui.mainFrame.Bind(wx.EVT_TIMER, self._on_clipboard_tick, self._clip_timer)
+        # 绝不把 wx.Timer 挂在 gui.mainFrame 上，避免被第三方 NVDA 插件（如 objWatcher）
+        # 无 source 且未调用 event.Skip() 的 gui.mainFrame.Bind(wx.EVT_TIMER, ...) 全局吞掉！
+        self._ui_timer = wx.Timer()
+        self._clip_timer = wx.Timer()
+        self._ui_timer.Bind(wx.EVT_TIMER, self._on_tick)
+        self._clip_timer.Bind(wx.EVT_TIMER, self._on_clipboard_tick)
         self.clipboard = ClipboardMonitor(
             self._clip_timer,
             lambda text: self.load_text(text, from_clipboard=True),
@@ -311,6 +327,7 @@ class PrompterController:
         title: str = "",
         artist: str = "",
         target_mode: str | None = None,
+        announce: bool = True,
     ) -> bool:
         if self.store.state.run_state in {"following", "paused"}:
             self.announce("请先停止跟随，再载入新文稿或歌词")
@@ -325,14 +342,16 @@ class PrompterController:
         if doc.is_timed and doc.mode == "speech":
             doc.change_mode("singing_accompaniment")
             settings.update({"mode": "singing_accompaniment"})
+            settings.save_to_disk()
         elif target_mode and target_mode in VALID_MODES:
             settings.update({"mode": target_mode})
+            settings.save_to_disk()
 
         self._cancel_prompt()
         self.document = doc
         self.matcher.reset()
         self.rate_follower.reset()
-        self.scheduler.reset()
+        self.scheduler.reset(keep_media_clock=bool(self.store.state.media_synced))
         self._reset_stall_state()
         self._prepared_index = -1
         self._prepared_text = ""
@@ -342,8 +361,9 @@ class PrompterController:
         self._send_language_config()
         self.session.save(doc, force=True)
         self._sync_store_basics()
-        kind_note = "LRC 时间轴歌词" if doc.is_timed else ("剪贴板文稿" if from_clipboard else "文稿")
-        self.announce(f"已载入{kind_note}《{doc.display_title}》，共 {len(doc)} 句，当前为{MODE_LABELS.get(doc.mode, doc.mode)}模式")
+        if announce:
+            kind_note = "LRC 时间轴歌词" if doc.is_timed else ("剪贴板文稿" if from_clipboard else "文稿")
+            self.announce(f"已载入{kind_note}《{doc.display_title}》，共 {len(doc)} 句，当前为{MODE_LABELS.get(doc.mode, doc.mode)}模式")
         return True
 
     def open_document(self) -> None:
@@ -417,20 +437,30 @@ class PrompterController:
         else:
             self.announce(f"已恢复《{doc.display_title}》到第 {doc.index + 1} 句，共 {len(doc)} 句")
 
+    def set_working_mode(self, mode: str, *, announce: bool = False) -> None:
+        if mode not in VALID_MODES:
+            return
+        settings.update({"mode": mode})
+        settings.save_to_disk()
+        if self.document:
+            self.document.change_mode(mode)
+            self.session.save(self.document, force=True)
+        self.matcher.reset()
+        self.rate_follower.reset()
+        keep_clock = (mode == "singing_accompaniment") and bool(self.store.state.media_synced)
+        self.scheduler.reset(keep_media_clock=keep_clock)
+        self._sync_media_sync_state()
+        self._sync_store_basics()
+        if self._alive(self._song_dialog) and hasattr(self._song_dialog, "sync_mode"):
+            self._song_dialog.sync_mode(mode)
+        if announce:
+            self.announce(f"已切换为{MODE_LABELS.get(mode, mode)}模式")
+
     def cycle_mode(self) -> None:
         cur = self.document.mode if self.document else settings.get("mode")
         idx = VALID_MODES.index(cur) if cur in VALID_MODES else 0
         nxt = VALID_MODES[(idx + 1) % len(VALID_MODES)]
-        settings.update({"mode": nxt})
-        if self.document:
-            self.document.change_mode(nxt)
-            self.session.save(self.document, force=True)
-        self.matcher.reset()
-        self.rate_follower.reset()
-        self.scheduler.reset()
-        self._sync_media_sync_state()
-        self._sync_store_basics()
-        self.announce(f"已切换为{MODE_LABELS.get(nxt, nxt)}模式")
+        self.set_working_mode(nxt, announce=True)
 
     def cycle_ear_channel(self) -> None:
         order = ("both", "left", "right")
@@ -553,6 +583,7 @@ class PrompterController:
         self._launch_id += 1
         self._session_id += 1
         self._sidecar_ready = False
+        self._loaded_asr_tier = ""
         proto, self._sidecar = self._sidecar, None
         if proto is not None:
             proto.stop(PROCESS_STOP_TIMEOUT_SECONDS)
@@ -599,6 +630,7 @@ class PrompterController:
             "context": self._build_context_window() if include_context else "",
             "modelDirectory": settings.get("modelDirectory"),
             "mediaDuration": self._media_duration,
+            "allowOnlineLyrics": bool(settings.get("allowOnlineLyrics")),
             "acrHost": settings.get("acrHost") or "",
             "acrAccessKey": settings.get("acrAccessKey") or "",
             "acrAccessSecret": settings.get("acrAccessSecret") or "",
@@ -621,13 +653,13 @@ class PrompterController:
         if not self._sidecar or not self._sidecar.running:
             return
         need_smtc = (
-            self.store.state.run_state == "following"
+            self.store.state.run_state in {"loading", "following"}
             and self.document is not None
             and self.document.mode == "singing_accompaniment"
             and bool(settings.get("syncWithSystemMedia"))
         )
         self._sidecar.send(make_command("startMediaSync" if need_smtc else "stopMediaSync", session=self._session_id))
-        if not need_smtc:
+        if not need_smtc and not getattr(self, "_builtin_playing", False):
             self.store.update(media_synced=False)
 
     # ---------- 跟随、暂停、唱一句找歌词 ----------
@@ -641,7 +673,7 @@ class PrompterController:
             return
         self.start_follow()
 
-    def start_follow(self) -> None:
+    def start_follow(self, announce_prefix: str = "") -> None:
         run = self.store.state.run_state
         if run in {"loading", "following", "paused"}:
             self.announce("当前已在跟随中，如需结束请选择停止跟随")
@@ -649,18 +681,36 @@ class PrompterController:
         self._restarts = 0
         self.matcher.reset()
         self.rate_follower.reset_sentence()
-        self.scheduler.reset()
+        # 若伴奏正在播放（内置播放器或外部播放器 SMTC），保留活跃播放时钟以免刚启动伴奏跟随时漏报歌词！
+        self.scheduler.reset(keep_media_clock=bool(self.store.state.media_synced))
         self._reset_stall_state()
         self._completed_index = -1
         self._awaiting_initial_prompt = self.document is not None
+        self._awaiting_ready_announce = self.document is None
         self.store.update(run_state="loading", microphone_status="loading")
         if self._start_recognition_session():
+            self._sync_media_sync_state()
             self.voice.prepare_async("zh")
             self.voice.prepare_async("yue")
             if self.document is None:
                 self.announce("正在启动识别，就绪后可说出指令或唱一句找歌词")
             else:
-                self.announce(f"正在加载模型并准备{MODE_LABELS.get(self.document.mode, '')}跟随")
+                mode_name = MODE_LABELS.get(self.document.mode, "")
+                req_tier = str(settings.get("tier") or "auto")
+                model_warm = bool(
+                    self._loaded_asr_tier
+                    and (req_tier == "auto" or self._loaded_asr_tier == req_tier)
+                )
+                verb = "正在启动" if model_warm else "正在加载模型并启动"
+                msg = f"{announce_prefix}{verb}{mode_name}跟随"
+                if self._alive(self._song_dialog):
+                    self._song_dialog.show_status(msg + "…")
+                # 若由 Alt+P 播歌自动触发，由播歌状态统一播报，避免同时叠报多条启动提示
+                if not getattr(self, "_pending_play_title", ""):
+                    self.announce(msg)
+        else:
+            if self._alive(self._song_dialog):
+                self._song_dialog.show_status("启动跟随失败，请检查识别运行环境或本地模型。")
 
     def stop_follow(self, announce: bool = True) -> None:
         was_active = self.store.state.is_active
@@ -735,55 +785,105 @@ class PrompterController:
         self.announce("正在准备听唱搜歌，请稍候")
 
     # ---------- 搜歌与本地曲库 ----------
-    def search_songs(self, query: str, notify_dialog: bool = False) -> None:
+    def search_songs(
+        self,
+        query: str,
+        notify_dialog: bool = False,
+        sources: list[str] | None = None,
+        accompaniment_only: bool = False,
+        offline_only: bool = False,
+    ) -> None:
         query = (query or "").strip()
         if not query:
             return
         self._search_notify_dialog = notify_dialog
-        local_hits = self.lyrics_library.search(query, limit=5, language=self.language.language)
-        if not settings.get("allowOnlineLyrics"):
-            self._present_song_candidates(local_hits, query)
+        src_labels = {"qqmusic": "QQ 音乐", "netease": "网易云音乐", "kugou": "酷狗音乐", "kuwo": "酷我音乐", "migu": "咪咕音乐"}
+        explicit_sources = [s for s in (sources or []) if s]
+
+        # 仅离线模式或用户主动点击“本地离线搜索”：直接执行本地曲库完整匹配并给出明确状态反馈
+        if offline_only or not settings.get("allowOnlineLyrics"):
+            self._search_pending_req_id = 0
+            self._search_pending_deadline = 0.0
+            if self._alive(self._song_dialog):
+                self._song_dialog.show_status(f"正在本地曲库离线搜索「{query}」…")
+            local_hits = self.lyrics_library.search(query, limit=24, language=self.language.language)
+            self._present_song_candidates(local_hits, query, search_mode="offline", from_ui=bool(notify_dialog))
             return
+
+        local_hits = [] if (explicit_sources or accompaniment_only) else self.lyrics_library.search(query, limit=10, language=self.language.language)
         self._local_search_temp = (query, local_hits)
         if self._ensure_sidecar(announce_error=False):
             req_id = self._next_request_id()
             self._search_pending_req_id = req_id
             self._search_pending_query = query
             self._search_pending_deadline = time.monotonic() + 12.0
+            src_desc = "、".join(src_labels.get(s, s) for s in explicit_sources) if explicit_sources else ""
             if self._alive(self._song_dialog):
-                self._song_dialog.show_status(f"正在联网搜索「{query}」，请稍候…")
-            self._sidecar.send(
-                make_command(
-                    "searchLyrics", request_id=req_id, query=query, limit=6,
-                    mediaDuration=self._media_duration,
-                )
-            )
-            self.announce(f"正在搜索「{query}」，请稍候")
+                status_msg = f"正在通过 {src_desc} 搜索「{query}」，请稍候…" if src_desc else f"正在联网搜索「{query}」，请稍候…"
+                self._song_dialog.show_status(status_msg)
+            cmd_kwargs = {
+                "request_id": req_id,
+                "query": query,
+                "limit": 24,
+                "mediaDuration": self._media_duration,
+                "accompanimentOnly": bool(accompaniment_only),
+            }
+            if explicit_sources:
+                cmd_kwargs["sources"] = explicit_sources
+            self._sidecar.send(make_command("searchLyrics", **cmd_kwargs))
+            # 手动在搜歌窗口提交搜索时不额外语音播报“正在搜索”，由读屏直接反馈界面；仅语音发起无 UI 时播报
+            if not notify_dialog:
+                self.announce(f"正在通过{src_desc}搜索「{query}」，请稍候" if src_desc else f"正在搜索「{query}」，请稍候")
         else:
-            self._present_song_candidates(local_hits, query)
+            self._present_song_candidates(local_hits, query, search_mode="offline", from_ui=bool(notify_dialog))
 
-    def _present_song_candidates(self, candidates: list[SongCandidate], query: str) -> None:
-        self.pending_candidates = candidates[:5]
-        self._sync_store_basics()
+    def _present_song_candidates(
+        self,
+        candidates: list[SongCandidate],
+        query: str,
+        search_mode: str = "online",
+        from_ui: bool = False,
+    ) -> None:
+        if search_mode == "sing":
+            prefix = f"识别到「{query}」"
+            empty_hint = "请换一句副歌再试"
+        elif search_mode == "offline":
+            prefix = f"本地离线搜索「{query}」"
+            empty_hint = "本地曲库中未找到匹配歌曲"
+        else:
+            prefix = f"搜索「{query}」"
+            empty_hint = "请换个关键词再试"
+
         if self._alive(self._song_dialog):
             summary = (
-                f"识别到「{query}」，找到 {len(self.pending_candidates)} 个候选（上下键选择，回车载入）。"
-                if self.pending_candidates
-                else f"识别到「{query}」，但未找到匹配歌曲。"
+                f"{prefix}，共找到 {len(candidates)} 首歌曲（上下键选择，回车按当前工作模式启动提词）。"
+                if candidates
+                else f"{prefix}，未找到匹配歌曲。"
             )
-            self._song_dialog.show_results(self.pending_candidates, summary)
+            self._song_dialog.show_results(candidates, summary)
+
+        # 手动在搜歌窗口操作搜索时，候选由窗口列表持有；绝不滞留在 pending_candidates 中，
+        # 避免唱到一半被环境声/歌词误识别成“选第2首”直接把当前歌词替换成另一位歌手的版本！
+        if from_ui and self._alive(self._song_dialog):
+            self.pending_candidates.clear()
+            self.command_layer.clear_candidate_picker()
+            self._sync_store_basics()
+            if not candidates:
+                self.announce("未找到匹配歌曲")
+            return
+
+        self.pending_candidates = list(candidates)
+        self._sync_store_basics()
+
         if not self.pending_candidates:
             self.command_layer.clear_candidate_picker()
-            self.announce(f"识别到「{query}」，但没有找到匹配的歌词，请换一句副歌再试")
+            self.announce(f"{prefix}，没有找到匹配的歌曲，{empty_hint}")
             return
-        # 自动开启 25 秒免前缀数字选歌模式：完整播报全部候选（最多 5 首），直接按 1~5 载入！
+        # 语音发起的无 UI 搜歌：不播报总首数，直接报告有哪些候选曲目供按 1~5 选择
         self.command_layer.activate_candidate_picker(timeout=25.0)
         top = self.pending_candidates[:5]
         spoken = "；".join(f"{i}，{c.title}" + (f"，{c.artist}" if c.artist else "") for i, c in enumerate(top, 1))
-        self.announce(
-            f"识别到「{query}」，找到 {len(self.pending_candidates)} 首歌曲：{spoken}。"
-            f"请直接按数字 1 到 {len(self.pending_candidates)} 载入，或按 Escape 取消"
-        )
+        self.announce(f"{spoken}。请按数字 1 到 {len(top)} 载入，按 Escape 取消")
 
     def select_song_candidate(self, number: int, target_mode: str | None = None) -> None:
         idx = int(number) - 1
@@ -802,30 +902,279 @@ class PrompterController:
         self._sync_store_basics()
         self.announce("已取消选歌")
 
-    def load_song_candidate(self, candidate: SongCandidate, target_mode: str | None = None) -> None:
-        # 如果正在跟随或听唱搜歌，先安全停掉以便载入新歌词
-        if self.store.state.run_state in {"song_search", "following", "paused"}:
+    def load_song_candidate(
+        self,
+        candidate: SongCandidate,
+        target_mode: str | None = None,
+        auto_start: bool = False,
+        preferred_platform: str = "",
+    ) -> None:
+        # 选定任意曲目后立刻清空语音候选列表，防止播放/演唱期间误触发数字选歌把歌词换成别的版本！
+        self.pending_candidates.clear()
+        self.command_layer.clear_candidate_picker()
+        # 记录加载前是否处于跟随/待命/听唱搜歌状态；当按钮主动点击“启动伴奏跟随/启动弹唱”(auto_start=True) 时立即启动跟随
+        was_active = self.store.state.run_state in {"song_search", "loading", "following", "paused", "waiting"}
+        should_start = bool(auto_start) or was_active
+        if was_active:
             self.stop_follow(announce=False)
         mode = target_mode or (settings.get("mode") if settings.get("mode") != "speech" else "singing_accompaniment")
-        if candidate.lyrics_text:
+        mode_name = MODE_LABELS.get(mode, mode)
+        pref_plat = (preferred_platform or "").strip()
+        # 如果该歌曲（且同平台条件）已经载入到当前文稿中，无需重复联网拉取 LRC，直接 0ms 切换模式并启动跟随！
+        already_loaded_same = (
+            self.document is not None
+            and self.document.title == candidate.title
+            and self.document.artist == candidate.artist
+            and (not pref_plat or self._loaded_song_platform == pref_plat)
+        )
+        if already_loaded_same and not candidate.lyrics_text:
+            if self.document.mode != mode:
+                self.document.change_mode(mode)
+            if mode in VALID_MODES:
+                settings.update({"mode": mode})
+                settings.save_to_disk()
+            self.matcher.reset()
+            self.rate_follower.reset_sentence()
+            self.scheduler.reset(keep_media_clock=bool(self.store.state.media_synced))
+            self._reset_stall_state()
+            self._sync_store_basics()
+            if should_start:
+                self.start_follow(announce_prefix=f"《{candidate.title}》，")
+            elif self._alive(self._song_dialog):
+                self._song_dialog.show_status(f"已载入《{candidate.title}》（{mode_name}模式）。")
+            return
+        # 如果用户指定了单一平台且当前候选并非该平台的歌词，强制按该平台重新拉取歌词
+        can_use_inline_lyrics = bool(candidate.lyrics_text) and (
+            not pref_plat or candidate.source == pref_plat
+        )
+        if can_use_inline_lyrics:
             path = candidate.path
             if candidate.source != "local":
-                saved = self.lyrics_library.save_song(candidate.title, candidate.artist, candidate.lyrics_text, candidate.source)
+                saved = self.lyrics_library.save_song(
+                    candidate.title,
+                    candidate.artist,
+                    candidate.lyrics_text,
+                    candidate.source,
+                    album=candidate.album,
+                    duration=candidate.duration,
+                )
                 path = str(saved)
-            self.load_text(candidate.lyrics_text, source_path=path, title=candidate.title, artist=candidate.artist, target_mode=mode)
+            loaded = self.load_text(
+                candidate.lyrics_text,
+                source_path=path,
+                title=candidate.title,
+                artist=candidate.artist,
+                target_mode=mode,
+                announce=not should_start,
+            )
+            if loaded:
+                self._loaded_song_platform = pref_plat or candidate.source
+            if loaded and should_start:
+                self.start_follow(announce_prefix=f"已载入《{candidate.title}》，")
+            elif loaded and self._alive(self._song_dialog):
+                self._song_dialog.show_status(f"已载入《{candidate.title}》（{mode_name}模式）。")
             return
         if not self._ensure_sidecar():
+            if self._alive(self._song_dialog):
+                self._song_dialog.show_status(f"无法下载《{candidate.title}》的歌词，识别后台未启动。")
             return
         self._pending_load_mode = mode
+        self._pending_load_meta = {"album": candidate.album, "duration": candidate.duration, "source": pref_plat or candidate.source}
+        self._resume_follow_after_load = should_start
         req_id = self._next_request_id()
         self._sidecar.send(
             make_command(
                 "fetchLyrics", request_id=req_id,
                 songId=candidate.song_id, title=candidate.title, artist=candidate.artist,
-                lyricsText=candidate.lyrics_text,
+                lyricsText="" if (pref_plat and candidate.source != pref_plat) else candidate.lyrics_text,
+                preferredPlatform=pref_plat,
             )
         )
-        self.announce(f"正在下载《{candidate.title}》的 LRC 歌词并缓存到本地…")
+        msg = (
+            f"正在下载《{candidate.title}》的歌词，完成后自动启动{mode_name}跟随…"
+            if should_start
+            else f"正在下载《{candidate.title}》的 LRC 歌词并缓存到本地…"
+        )
+        if self._alive(self._song_dialog):
+            self._song_dialog.show_status(msg)
+        if not getattr(self, "_pending_play_title", ""):
+            self.announce(msg)
+
+    # ---------- LX Music 自定义音源与内置音频播放 ----------
+    def play_song_accompaniment(
+        self,
+        candidate: SongCandidate,
+        playlist: list[SongCandidate] | None = None,
+        preferred_platform: str = "",
+    ) -> None:
+        """选歌后同时载入歌词，并通过 LX 自定义音源/免登录直链直接播放歌曲（若指定平台则严格仅用该平台）。"""
+        if not self._ensure_sidecar():
+            if self._alive(self._song_dialog):
+                self._song_dialog.show_status(f"无法播放《{candidate.title}》，后台服务未启动。")
+            return
+        pref_plat = (preferred_platform or "").strip()
+        self._acc_preferred_platform = pref_plat
+        if playlist is not None:
+            self._acc_playlist = list(playlist)
+        elif not getattr(self, "_acc_playlist", None):
+            self._acc_playlist = [candidate]
+        try:
+            self._acc_index = next(
+                (i for i, c in enumerate(self._acc_playlist) if c.song_id == candidate.song_id),
+                0,
+            )
+        except Exception:
+            self._acc_index = 0
+        self._pending_play_title = candidate.title
+        self._builtin_playing = False
+        self.store.update(media_synced=False)
+        cur_work_mode = str(settings.get("mode") or "singing_accompaniment")
+        log.info(
+            "Voice Prompter 2 播歌请求：title=%s artist=%s sid=%s work_mode=%s cur_run=%s",
+            candidate.title, candidate.artist, candidate.song_id, cur_work_mode, self.store.state.run_state,
+        )
+        # 严格尊重当前工作模式：仅当处于伴奏跟随模式时，播歌才自动载入并启动伴奏跟随；
+        # 若当前处于弹唱模式，播放歌曲仅作试听/原曲参考，绝不切模式也不触发伴奏跟随！
+        if cur_work_mode != "singing_live":
+            same_loaded_acc = (
+                self.document is not None
+                and self.document.mode == "singing_accompaniment"
+                and self.document.title == candidate.title
+                and self.document.artist == candidate.artist
+                and (not pref_plat or self._loaded_song_platform == pref_plat)
+            )
+            if same_loaded_acc:
+                self.scheduler.reset(keep_media_clock=False)
+                if self.store.state.run_state == "paused":
+                    self._set_paused(False)
+                elif self.store.state.run_state not in {"loading", "following"}:
+                    self.start_follow()
+            else:
+                self.load_song_candidate(
+                    candidate,
+                    target_mode="singing_accompaniment",
+                    auto_start=True,
+                    preferred_platform=pref_plat,
+                )
+        req_id = self._next_request_id()
+        self._sidecar.send(
+            make_command(
+                "playAccompaniment",
+                request_id=req_id,
+                songId=candidate.song_id,
+                title=candidate.title,
+                artist=candidate.artist,
+                album=candidate.album,
+                duration=candidate.duration,
+                preferredPlatform=pref_plat,
+            )
+        )
+        self.announce(f"正在解析并播放《{candidate.title}》，请稍候")
+
+    def prev_accompaniment(self) -> None:
+        pl = getattr(self, "_acc_playlist", None) or []
+        if not pl:
+            self.announce("当前没有播放列表")
+            return
+        idx = (int(getattr(self, "_acc_index", 0)) - 1) % len(pl)
+        self._acc_index = idx
+        self.play_song_accompaniment(
+            pl[idx], playlist=pl, preferred_platform=str(getattr(self, "_acc_preferred_platform", "") or ""),
+        )
+
+    def next_accompaniment(self) -> None:
+        pl = getattr(self, "_acc_playlist", None) or []
+        if not pl:
+            self.announce("当前没有播放列表")
+            return
+        idx = (int(getattr(self, "_acc_index", 0)) + 1) % len(pl)
+        self._acc_index = idx
+        self.play_song_accompaniment(
+            pl[idx], playlist=pl, preferred_platform=str(getattr(self, "_acc_preferred_platform", "") or ""),
+        )
+
+    def seek_accompaniment_relative(self, delta_seconds: float) -> None:
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(
+                make_command("seekRelativeAccompaniment", request_id=self._next_request_id(), delta=float(delta_seconds))
+            )
+        else:
+            self.announce("当前没有正在播放的歌曲")
+
+    def pause_accompaniment_playback(self) -> None:
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(make_command("pauseAccompaniment", request_id=self._next_request_id()))
+        else:
+            self.announce("当前没有正在播放的歌曲")
+
+    def resume_accompaniment_playback(self) -> None:
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(make_command("resumeAccompaniment", request_id=self._next_request_id()))
+        else:
+            self.announce("当前没有正在播放的歌曲")
+
+    def toggle_accompaniment_playback(self) -> None:
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(make_command("toggleAccompaniment", request_id=self._next_request_id()))
+        else:
+            self.announce("当前没有正在播放的歌曲")
+
+    def stop_accompaniment_playback(self) -> None:
+        if self._sidecar and self._sidecar.running:
+            self._sidecar.send(make_command("stopAccompaniment", request_id=self._next_request_id()))
+        else:
+            self.announce("当前没有正在播放的歌曲")
+
+    def lx_list_sources(self) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxListSources", request_id=self._next_request_id()))
+
+    def lx_import_file(self, file_path: str, update_url: str = "") -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(
+            make_command("lxImportFile", request_id=self._next_request_id(), filePath=file_path, updateUrl=update_url)
+        )
+
+    def lx_import_url(self, url: str) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxImportUrl", request_id=self._next_request_id(), url=url))
+
+    def lx_update_source(self, source_id: str) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxUpdateSource", request_id=self._next_request_id(), sourceId=source_id))
+
+    def lx_set_enabled(self, source_id: str, enabled: bool) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(
+            make_command("lxSetEnabled", request_id=self._next_request_id(), sourceId=source_id, enabled=bool(enabled))
+        )
+
+    def lx_remove_source(self, source_id: str) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxRemoveSource", request_id=self._next_request_id(), sourceId=source_id))
+
+    def lx_test_source(self, source_id: str) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxTestSource", request_id=self._next_request_id(), sourceId=source_id))
+
+    def lx_sync_repo(self, repo_url: str) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxSyncRepo", request_id=self._next_request_id(), repoUrl=repo_url))
+        self.announce("正在追踪并同步音源仓库，自动校验可用源与更新，请稍候")
+
+    def lx_update_all(self) -> None:
+        if not self._ensure_sidecar():
+            return
+        self._sidecar.send(make_command("lxUpdateAll", request_id=self._next_request_id()))
+        self.announce("正在一键检查并更新全部在线音源，请稍候")
 
     # ---------- Sidecar 事件处理 ----------
     def _on_sidecar_exit(self, launch_id: int, code: int, closing: bool) -> None:
@@ -864,6 +1213,9 @@ class PrompterController:
             return
 
         if kind == "state":
+            evt_session = int(event.get("session", 0) or 0)
+            if evt_session and self._session_id and evt_session != self._session_id:
+                return
             mic = str(event.get("microphone") or self.store.state.microphone_status)
             following = bool(event.get("following"))
             paused = bool(event.get("paused"))
@@ -893,13 +1245,26 @@ class PrompterController:
                 actual_tier=tier,
             )
             self._sync_media_sync_state()
+            if following and mic == "capturing" and tier:
+                self._loaded_asr_tier = tier
+            if new_run == "waiting" and self.document is None and getattr(self, "_awaiting_ready_announce", False):
+                self._awaiting_ready_announce = False
+                self.announce("模型已加载，等待指令")
             if new_run == "following" and self.document is not None and self._awaiting_initial_prompt:
                 self._awaiting_initial_prompt = False
-                # 伴奏模式有前奏时先静候时间轴提前提词；演讲/弹唱模式直接先念当前句！
-                if not (self.document.mode == "singing_accompaniment" and self.document.is_timed and (self.document.current.start_time or 0) >= 3.0):
-                    self._speak_prompt(self.document.index)
+                if self._alive(self._song_dialog):
+                    self._song_dialog.show_status(
+                        f"已启动{MODE_LABELS.get(self.document.mode, '')}跟随：《{self.document.display_title}》"
+                    )
+                # 伴奏同步模式等待时间轴在每句开唱前自动提前报词；演讲/弹唱模式载入后立即读出第一句！
+                if self.document.mode == "singing_accompaniment" and self.document.is_timed:
+                    if not getattr(self, "_pending_play_title", ""):
+                        if self.store.state.media_synced:
+                            self.announce(f"伴奏同步已启动，《{self.document.display_title}》快唱前会自动报词")
+                        else:
+                            self.announce(f"伴奏同步已就绪，《{self.document.display_title}》播放歌曲后会在快唱前自动报词")
                 else:
-                    self.announce(f"伴奏同步已就绪，《{self.document.display_title}》会在开唱前自动提前报词")
+                    self._speak_prompt(self.document.index)
             return
 
         if kind == "mediaTimeline":
@@ -908,16 +1273,43 @@ class PrompterController:
             pos = float(event.get("position") or 0.0)
             dur = float(event.get("duration") or 0.0)
             title = str(event.get("title") or "")
+            app_name = str(event.get("app") or "")
+            if app_name == "VoicePrompterBuiltin":
+                self._builtin_playing = bool(active and playing)
+            pending_title = getattr(self, "_pending_play_title", "")
+            if pending_title:
+                p_norm = normalize_text(pending_title)
+                t_norm = normalize_text(title)
+                title_ok = bool(
+                    title == pending_title
+                    or (p_norm and t_norm and (p_norm in t_norm or t_norm in p_norm))
+                    or (app_name == "VoicePrompterBuiltin" and pos < 2.5)
+                )
+                if active and playing and title_ok:
+                    self._pending_play_title = ""
+                    log.info("Voice Prompter 2 伴奏时间轴已同步：title=%s pos=%.2fs dur=%.1fs app=%s", title, pos, dur, app_name)
+                else:
+                    # 切歌加载中忽略上一首残留的 mediaTimeline，避免旧歌进度串台污染新歌调度器！
+                    self.store.update(media_synced=False)
+                    return
             if dur > 0:
                 self._media_duration = dur
-            if active:
-                self.scheduler.sync_media_timeline(pos, playing, time.monotonic())
+            allow_media_clock = (
+                (self.document is not None and self.document.mode == "singing_accompaniment")
+                or (self.document is None and settings.get("mode") != "singing_live")
+            )
+            if allow_media_clock:
+                if active:
+                    self.scheduler.sync_media_timeline(pos, playing, time.monotonic())
+                else:
+                    self.scheduler.sync_media_timeline(pos, False, time.monotonic())
             self.store.update(media_synced=bool(active and playing), media_title=title, media_position=pos)
             return
 
         if kind == "modelPreloaded":
             if event.get("ok"):
                 tier = str(event.get("tier") or self.store.state.actual_tier)
+                self._loaded_asr_tier = tier
                 self.store.update(actual_tier=tier, recognizer_status="已预热就绪")
                 log.info("Voice Prompter 2 后台模型预热完成（tier=%s，耗时 %.2fs）", tier, float(event.get("seconds") or 0.0))
             return
@@ -1065,7 +1457,7 @@ class PrompterController:
                 self.announce(err_msg)
                 return
             query = str(event.get("text") or "").strip()
-            local_hits = self.lyrics_library.search(query, limit=5, language=self.language.language)
+            local_hits = self.lyrics_library.search(query, limit=10, language=self.language.language)
             online_hits = []
             if settings.get("allowOnlineLyrics"):
                 for it in (event.get("items") or []):
@@ -1079,16 +1471,35 @@ class PrompterController:
                             score=float(it.get("score", 0.8)),
                             preview=str(it.get("preview", "")),
                             lyrics_text=str(it.get("lyrics_text", "")),
+                            duration=float(it.get("duration") or 0.0),
+                            album=str(it.get("album", "")),
                         )
                     )
             merged = list(local_hits)
-            seen = {(c.title.lower(), c.artist.lower()) for c in merged}
+            seen = {(c.title.lower(), c.artist.lower()): idx for idx, c in enumerate(merged)}
             for item in online_hits:
                 key = (item.title.lower(), item.artist.lower())
                 if key not in seen:
-                    seen.add(key)
+                    seen[key] = len(merged)
                     merged.append(item)
-            self._present_song_candidates(merged, query)
+                else:
+                    idx = seen[key]
+                    old = merged[idx]
+                    if (not old.album and item.album) or (old.duration <= 0.0 and item.duration > 0.0):
+                        merged[idx] = SongCandidate(
+                            song_id=old.song_id,
+                            title=old.title,
+                            artist=old.artist,
+                            source=old.source,
+                            has_lrc=old.has_lrc,
+                            score=old.score,
+                            preview=old.preview,
+                            path=old.path,
+                            lyrics_text=old.lyrics_text,
+                            duration=old.duration if old.duration > 0.0 else item.duration,
+                            album=old.album or item.album,
+                        )
+            self._present_song_candidates(merged, query, search_mode="sing")
             return
 
         if kind == "lyricsSearchResult":
@@ -1108,6 +1519,8 @@ class PrompterController:
                     score=float(it.get("score", 0.8)),
                     preview=str(it.get("preview", "")),
                     lyrics_text=str(it.get("lyrics_text", "")),
+                    duration=float(it.get("duration") or 0.0),
+                    album=str(it.get("album", "")),
                 )
                 for it in online_raw
             ]
@@ -1116,28 +1529,127 @@ class PrompterController:
             if temp and temp[0] == query:
                 local_hits = list(temp[1])
             merged = list(local_hits)
-            seen = {(c.title.lower(), c.artist.lower()) for c in merged}
+            seen = {(c.title.lower(), c.artist.lower()): idx for idx, c in enumerate(merged)}
             for item in online_hits:
                 key = (item.title.lower(), item.artist.lower())
                 if key not in seen:
-                    seen.add(key)
+                    seen[key] = len(merged)
                     merged.append(item)
+                else:
+                    idx = seen[key]
+                    old = merged[idx]
+                    if (not old.album and item.album) or (old.duration <= 0.0 and item.duration > 0.0):
+                        merged[idx] = SongCandidate(
+                            song_id=old.song_id,
+                            title=old.title,
+                            artist=old.artist,
+                            source=old.source,
+                            has_lrc=old.has_lrc,
+                            score=old.score,
+                            preview=old.preview,
+                            path=old.path,
+                            lyrics_text=old.lyrics_text,
+                            duration=old.duration if old.duration > 0.0 else item.duration,
+                            album=old.album or item.album,
+                        )
+            if online_hits:
+                merged = [c for c in merged if c.source != "local" or c.score >= 0.72]
+            merged.sort(key=lambda c: (round(c.score, 3), 1 if c.source == "local" else 0), reverse=True)
             if err_msg and not merged:
                 log.warning(f"Voice Prompter 2 联网搜歌词错误：{err_msg}")
-            self._present_song_candidates(merged, query)
+            self._present_song_candidates(
+                merged, query, search_mode="online", from_ui=bool(getattr(self, "_search_notify_dialog", False)),
+            )
             return
 
         if kind == "lyricsFetched":
             if not event.get("ok") or not event.get("lyricsText"):
-                self.announce(f"拉取歌词失败：{event.get('error') or '暂无可用歌词'}")
+                self._resume_follow_after_load = False
+                self._pending_load_meta = {}
+                err = f"拉取歌词失败：{event.get('error') or '暂无可用歌词'}"
+                if self._alive(self._song_dialog):
+                    self._song_dialog.show_status(err)
+                self.announce(err)
                 return
             title = str(event.get("title") or "")
             artist = str(event.get("artist") or "")
             lrc = str(event.get("lyricsText"))
-            saved = self.lyrics_library.save_song(title, artist, lrc, source="online")
+            meta = getattr(self, "_pending_load_meta", None) or {}
+            saved = self.lyrics_library.save_song(
+                title,
+                artist,
+                lrc,
+                source=str(meta.get("source") or "online"),
+                album=str(meta.get("album") or ""),
+                duration=float(meta.get("duration") or 0.0),
+            )
             mode = self._pending_load_mode or "singing_accompaniment"
+            resume_follow = bool(getattr(self, "_resume_follow_after_load", False))
             self._pending_load_mode = None
-            self.load_text(lrc, source_path=str(saved), title=title, artist=artist, target_mode=mode)
+            self._pending_load_meta = {}
+            self._resume_follow_after_load = False
+            loaded = self.load_text(
+                lrc,
+                source_path=str(saved),
+                title=title,
+                artist=artist,
+                target_mode=mode,
+                announce=not resume_follow,
+            )
+            if loaded:
+                self._loaded_song_platform = str(meta.get("source") or "")
+            if loaded and resume_follow:
+                self.start_follow(announce_prefix=f"已载入《{title}》，")
+            elif loaded and self._alive(self._song_dialog):
+                self._song_dialog.show_status(f"已载入《{title}》（{MODE_LABELS.get(mode, mode)}模式）。")
+            return
+
+        if kind == "lxSources":
+            sources = event.get("sources") or []
+            node_ok = bool(event.get("nodeAvailable", True))
+            tracked = event.get("trackedRepos") or []
+            if self._alive(self._lx_dialog):
+                self._lx_dialog.show_sources(sources, node_available=node_ok, tracked_repos=tracked)
+            return
+
+        if kind == "lxRepoProgress":
+            msg = str(event.get("message") or "")
+            if self._alive(self._lx_dialog) and msg:
+                self._lx_dialog.show_status(msg)
+            return
+
+        if kind == "lxRepoSynced":
+            msg = str(event.get("message") or "")
+            sources = event.get("sources") or []
+            tracked = event.get("trackedRepos") or []
+            if self._alive(self._lx_dialog):
+                self._lx_dialog.show_sources(sources, node_available=True, summary=msg, tracked_repos=tracked)
+            if msg:
+                self.announce(msg)
+            return
+
+        if kind == "lxSourceResult":
+            msg = str(event.get("message") or "")
+            sources = event.get("sources") or []
+            if self._alive(self._lx_dialog):
+                self._lx_dialog.show_sources(sources, node_available=True, summary=msg)
+            if msg:
+                self.announce(msg)
+            return
+
+        if kind == "accompanimentState":
+            msg = str(event.get("message") or "")
+            status = str(event.get("status") or "")
+            if status == "playing":
+                self._builtin_playing = True
+            elif status in {"paused", "stopped", "ended", "error"}:
+                self._builtin_playing = False
+            if status in {"playing", "stopped", "ended", "error"}:
+                self._pending_play_title = ""
+            if self._alive(self._song_dialog) and msg:
+                self._song_dialog.show_status(msg)
+            if status in {"playing", "paused", "stopped", "ended", "error"} and msg:
+                self.announce(msg)
             return
 
         if kind == "alignProgress":
@@ -1198,10 +1710,15 @@ class PrompterController:
 
         # 2. 自定义免手语音命令（支持直播防误触前缀、上一句/下一句/再读一遍/从头开始/搜歌/哼唱识别/切换语种等）
         if is_final:
+            can_pick_voice = bool(
+                self.pending_candidates
+                and self.command_layer.candidate_pick_active
+                and run != "following"
+            )
             cmd = parse_voice_command(
                 text,
                 following=(run == "following"),
-                has_candidates=bool(self.pending_candidates),
+                has_candidates=can_pick_voice,
                 registry=self.language_packs,
                 commands=settings.get_effective_voice_commands(self.language_packs.custom_packs()),
                 prefix=str(settings.get("voiceCommandPrefix") or ""),
@@ -1220,6 +1737,12 @@ class PrompterController:
 
         if protected:
             self.rate_follower.note_timing(now, False, True)
+            return
+
+        # 伴奏同步且播放时间轴活跃时：播放器时间轴是唯一精准时钟，语音指令已在上方处理完毕，
+        # 不再让句末到达的 ASR final 反推偏移或干扰伴奏调度（避免误锁负偏移导致卡句/迟报）。
+        is_timed_accompaniment = (self.document.mode == "singing_accompaniment" and self.document.is_timed)
+        if is_timed_accompaniment and self.store.state.media_synced:
             return
 
         # 3. 字面 + 音素混合匹配
@@ -1245,18 +1768,14 @@ class PrompterController:
             self.rate_follower.note(
                 self.document.index, len(self.document.current.normalized), ev.position, now, False, False,
             )
-            # 弹唱或无 SMTC 时用人声校准虚拟时钟；伴奏同步且 SMTC/MPC-HC 活跃时用首句人声自动锁前奏偏移！
-            if self.document.is_timed:
-                if self.store.state.media_synced:
-                    if is_final and ev.similarity >= 0.72 and ev.coverage >= 0.45 and not self.scheduler._offset_locked:
-                        locked = self.scheduler.lock_offset_from_asr(self.document, ev.index, self.store.state.media_position)
-                        if locked is not None:
-                            log.info("Voice Prompter 2 已根据人声自动锁定伴奏偏移：%.2f 秒", locked)
-                else:
-                    self.scheduler.calibrate_from_asr(self.document, ev.index, now)
+            # 弹唱或无播放器时间轴时用人声校准虚拟时钟
+            if self.document.is_timed and not self.store.state.media_synced:
+                self.scheduler.calibrate_from_asr(self.document, ev.index, now)
 
         if decision.lost:
-            if bool(settings.get("stallReminderEnabled")) and self.document.mode != "singing_accompaniment":
+            if is_timed_accompaniment:
+                return
+            if bool(settings.get("stallReminderEnabled")):
                 rescue = (
                     extract_remaining_text(self.document.current.text, self._last_progress_chars, overlap_chars=2)
                     if self._last_progress_chars > 0
@@ -1283,7 +1802,14 @@ class PrompterController:
         self.announce(f"已识别歌词“{query}”，正在查找歌曲")
         self.search_songs(query, notify_dialog=self._alive(self._song_dialog))
 
+    def _send_reset_dedup(self, clear_buffer: bool = False) -> None:
+        if self._sidecar and self._sidecar.running and self.store.state.run_state in {"following", "paused"}:
+            self._sidecar.send(
+                make_command("resetDedup", session=self._session_id, clearBuffer=bool(clear_buffer))
+            )
+
     def _execute_voice_command(self, category: str, value: str) -> None:
+        self._send_reset_dedup(clear_buffer=True)
         if category == "language":
             self.set_language(value)
         elif category == "pick_candidate":
@@ -1293,6 +1819,9 @@ class PrompterController:
                 self.select_song_candidate(int(value))
         elif category == "search_query":
             self.search_songs(value, notify_dialog=self._alive(self._song_dialog))
+        elif category == "search_query_source":
+            src_key, _, q = value.partition("|")
+            self.search_songs(q, notify_dialog=self._alive(self._song_dialog), sources=[src_key] if src_key else None)
         elif category == "control":
             if value == "pause" and self.store.state.run_state == "following":
                 self._set_paused(True)
@@ -1304,10 +1833,22 @@ class PrompterController:
                 if self.store.state.run_state == "following":
                     self.stop_follow(announce=False)
                 self.toggle_sing_search()
+            elif value == "play_pause":
+                self.pause_accompaniment_playback()
+            elif value == "play_resume":
+                self.resume_accompaniment_playback()
+            elif value == "play_stop":
+                self.stop_accompaniment_playback()
+            elif value == "play_prev":
+                self.prev_accompaniment()
+            elif value == "play_next":
+                self.next_accompaniment()
+            elif value == "play_rewind":
+                self.seek_accompaniment_relative(-10.0)
+            elif value == "play_forward":
+                self.seek_accompaniment_relative(10.0)
             elif value == "repeat_current":
                 self.repeat_current()
-            elif value == "repeat_next":
-                self.repeat_next()
             elif value == "next_sentence":
                 self.next_sentence()
             elif value == "prev_sentence":
@@ -1368,14 +1909,25 @@ class PrompterController:
             if temp and temp[0] == q:
                 local_hits = list(temp[1])
             if local_hits:
-                self._present_song_candidates(local_hits, q)
+                self._present_song_candidates(
+                    local_hits, q, search_mode="offline", from_ui=bool(getattr(self, "_search_notify_dialog", False)),
+                )
             else:
                 if self._alive(self._song_dialog):
                     self._song_dialog.show_status(f"搜索“{q}”超时，请检查网络或重试。")
                 self.announce(f"搜索“{q}”超时，没有获取到结果，请重试")
 
-        # 伴奏同步 / 弹唱长间奏的 LRC 提前量调度！
-        if self.store.state.run_state == "following" and self.document is not None and self.document.is_timed:
+        # 伴奏同步（loading 或 following 只要伴奏在播即准时提前报词）/ 弹唱长间奏的 LRC 提前量调度！
+        run_now = self.store.state.run_state
+        can_poll_scheduler = (
+            self.document is not None
+            and self.document.is_timed
+            and (
+                run_now == "following"
+                or (run_now == "loading" and self.document.mode == "singing_accompaniment")
+            )
+        )
+        if can_poll_scheduler:
             lang = self._voice_language()
             pros = self._prosody(lang)
             actions = self.scheduler.poll(
@@ -1395,44 +1947,59 @@ class PrompterController:
                     self.document.set_position(act.sentence_index)
                     self._sync_store_basics()
                 elif act.kind == "prompt":
-                    self._speak_prompt_text(act.text)
+                    self._speak_prompt_text(act.text, priority=PRIORITY_LYRIC_CUE, kind="prompt")
                 elif act.kind == "beep":
-                    self.voice.beep(lang)
+                    # 仅在没有最高优歌词正在播报时播放轻提示音，避免干扰提词
+                    if self.speech_arbiter.active_priority < PRIORITY_LYRIC_CUE:
+                        self.voice.beep(lang)
 
-        # 句内忘词/卡壳自动提醒：演讲与弹唱清唱模式下，若当前句读到一半停住或刚听完没接上，及时续报未读完部分！
+        # 语音看门狗自愈：若底层驱动未回 finished，超过估算耗时 + 1.2s 自动解锁并更新时间戳，同时拉起待播高优任务
+        timed_out, next_task = self.speech_arbiter.poll_watchdog(now)
+        if timed_out:
+            self._prompt_active = False
+            if self.speech_arbiter.last_prompt_finished_at > self._prompt_finished_at:
+                self._prompt_finished_at = self.speech_arbiter.last_prompt_finished_at
+            self._protected_until = (
+                now + PROMPT_CONFIG["speechProtectionSeconds"]
+                if self.store.state.run_state == "following" else 0.0
+            )
+        if next_task is not None:
+            self._dispatch_speech_task(next_task)
+
+        # 句内忘词/卡壳阈值自动重读：仅在演讲与弹唱清唱模式下生效，严格按 stallReminderSeconds 阈值触发
         if (
             self.store.state.run_state == "following"
             and self.document is not None
             and self.document.mode != "singing_accompaniment"
             and bool(settings.get("stallReminderEnabled"))
             and not self._prompt_active
+            and not self.speech_arbiter.is_busy
             and now >= self._protected_until
-            and self._stall_reminded_count < 2
+            and self._stall_reminded_count < 5
             and self._completed_index != self.document.index
         ):
-            idle_since = max(self._prompt_finished_at, self._last_progress_at, self._last_stall_remind_at)
+            idle_since = max(
+                self._prompt_finished_at,
+                self.speech_arbiter.last_prompt_finished_at,
+                self._last_progress_at,
+                self._last_stall_remind_at,
+            )
             if idle_since > 0.0:
                 base_wait = max(0.8, float(settings.get("stallReminderSeconds") or 2.0))
-                sing_extra = 0.6 if self.document.mode == "singing_live" else 0.0
-                if self._last_progress_chars > 0:
-                    # 已经读了一半但卡住：只精准续报未读完的后半句（带 2 字重叠方便顺畅接词）
-                    wait_sec = (base_wait + sing_extra) * (1.0 if self._stall_reminded_count == 0 else 1.5)
-                    if now - idle_since >= wait_sec:
+                # 首次达到用户设定的阈值立即重读/续报；连续多次未接上时平滑拉宽间隔防刷屏
+                factor = 1.0 if self._stall_reminded_count == 0 else (1.35 if self._stall_reminded_count == 1 else 1.75)
+                wait_sec = base_wait * factor
+                if now - idle_since >= wait_sec:
+                    if self._last_progress_chars > 0:
                         remainder = extract_remaining_text(
                             self.document.current.text, self._last_progress_chars, overlap_chars=2,
                         )
-                        if len(normalize_text(remainder)) >= 2:
-                            self._stall_reminded_count += 1
-                            self._last_stall_remind_at = now
-                            self._speak_prompt_text(remainder)
-                else:
-                    # 语音库刚念完整句，但用户愣住一直没开口：稍等后重报当前句（演讲模式更快，清唱稍宽）
-                    start_extra = 1.5 if self.document.mode == "speech" else 2.6
-                    wait_sec = (base_wait + start_extra) * (1.0 if self._stall_reminded_count == 0 else 1.6)
-                    if now - idle_since >= wait_sec:
-                        self._stall_reminded_count += 1
-                        self._last_stall_remind_at = now
-                        self._speak_prompt_text(self.document.current.text)
+                        cue_text = remainder if len(normalize_text(remainder)) >= 2 else self.document.current.text
+                    else:
+                        cue_text = self.document.current.text
+                    self._stall_reminded_count += 1
+                    self._last_stall_remind_at = now
+                    self._speak_prompt_text(cue_text, priority=PRIORITY_STALL_REMIND, kind="remind")
 
         # 心跳超时自愈
         limit = HEARTBEAT_TIMEOUT_SECONDS if self._sidecar_ready else PROCESS_START_TIMEOUT_SECONDS
@@ -1440,11 +2007,12 @@ class PrompterController:
             self._close_sidecar()
             if self.store.state.is_active:
                 self.store.update(run_state="stopped", microphone_status="released")
-                self.announce("识别后台无响应，已自动停止跟随")
+                self.announce("识别后台无响应，已自动停止跟随", priority=PRIORITY_COMMAND_ACK)
 
-        # 播报超时解保护
-        if self._prompt_active and now - self._prompt_started > 10.0:
+        # 兜底解保护
+        if self._prompt_active and not self.speech_arbiter.is_busy and now - self._prompt_started > 6.0:
             self._prompt_active = False
+            self._prompt_finished_at = max(self._prompt_finished_at, now)
             self._protected_until = 0.0
 
     def _on_clipboard_tick(self, _event) -> None:
@@ -1673,10 +2241,20 @@ class PrompterController:
             if pack.voice_identifier:
                 self.voice.prepare_async(pack.code)
 
+    def _cancel_nvda_if_shared_output(self, ear_override: str | None = None) -> None:
+        """若提词语音与 NVDA 读屏共用默认声卡与双耳输出，发声前先打断 NVDA 读屏，防止多语音库同时叠声。"""
+        out_dev = (settings.get("promptOutputDevice") or "default").strip()
+        ear_ch = ear_override or (settings.get("promptEarChannel") or "both").strip()
+        if out_dev == "default" and ear_ch == "both":
+            try:
+                speech.cancelSpeech()
+            except Exception:
+                pass
+
     def _cancel_prompt(self) -> None:
         self._speech_token += 1
-        if self._prompt_active:
-            self.voice.cancel(self._prompt_language)
+        self.speech_arbiter.cancel_all()
+        self.voice.cancel()
         self._prompt_active = False
         self._protected_until = (
             time.monotonic() + PROMPT_CONFIG["speechProtectionSeconds"]
@@ -1686,83 +2264,156 @@ class PrompterController:
     def _speak_prompt(self, index: int) -> None:
         if self.document is None:
             return
-        self._speak_prompt_text(self._build_prompt_text(index))
+        self._speak_prompt_text(self._build_prompt_text(index), priority=PRIORITY_LYRIC_CUE, kind="prompt")
 
-    def _speak_prompt_text(self, text: str) -> None:
-        if not text:
-            return
-        self._cancel_prompt()
-        lang = self._voice_language()
+    def _dispatch_speech_task(self, task: SpeechTask) -> None:
+        """真正将已获优先级仲裁放行的 SpeechTask 派发到底层单通道语音宿主或 NVDA。"""
+        lang = task.lang
         pros = self._prosody(lang)
         mode = self.document.mode if self.document else settings.get("mode")
-        rate = self.rate_follower.next_rate(pros["rate"], bool(settings.get("followSpeakingRate")), mode)
-        self._speech_token += 1
-        token = self._speech_token
-        self._prompt_language = lang
-        self._prompt_active = True
-        self._prompt_started = time.monotonic()
-        self._protected_until = float("inf") if self.store.state.run_state == "following" else 0.0
+        is_prompt_like = task.kind in {"prompt", "remind"}
+        rate = (
+            self.rate_follower.next_rate(pros["rate"], bool(settings.get("followSpeakingRate")), mode)
+            if is_prompt_like
+            else pros["rate"]
+        )
+        now = time.monotonic()
         voice_id = self.voice.describe(lang)
+        if is_prompt_like:
+            self._prompt_language = lang
+            self._prompt_active = True
+            self._prompt_started = now
+            max_protect = max(2.2, min(8.0, float(task.est_duration) + 1.2))
+            self._protected_until = (
+                now + max_protect
+                if self.store.state.run_state == "following" else 0.0
+            )
 
         if self.voice.uses_independent_host(lang):
-            def on_done(ok: bool, error: str, duration: float):
-                if duration > 0.2:
-                    self.duration_estimator.observe(text, voice_id, rate, duration)
-                wx.CallAfter(self._on_prompt_finished, token, ok, error)
+            self._cancel_nvda_if_shared_output(ear_override=task.ear_override)
 
-            if self.voice.speak(lang, text, rate=rate, pitch=pros["pitch"], volume=pros["volume"], callback=on_done):
+            def on_done(ok: bool, error: str, duration: float, _task=task, _vid=voice_id, _rate=rate):
+                if _task.kind in {"prompt", "remind"} and duration > 0.2:
+                    self.duration_estimator.observe(_task.text, _vid, _rate, duration)
+                wx.CallAfter(self._on_speech_task_finished, _task.token, _task.kind, ok, error)
+
+            if self.voice.speak(
+                lang,
+                task.text,
+                rate=rate,
+                pitch=pros["pitch"],
+                volume=pros["volume"],
+                ear_override=task.ear_override,
+                callback=on_done,
+            ):
                 return
 
-        # 默认语音或独立宿主正在后台热机时：0ms 直接通过 NVDA 立即发声，绝不卡顿按键！
+        # 默认语音或独立宿主正在后台热机时：先停全部独立宿主，再 0ms 直接通过 NVDA 立即发声，绝不叠声！
+        self.voice.cancel()
         try:
             speech.cancelSpeech()
         except Exception:
             pass
-        speech.speak([text], priority=speech.Spri.NOW)
-        self._on_prompt_finished(token, True, "")
+        speech.speak([task.text], priority=speech.Spri.NOW)
+        self._on_speech_task_finished(task.token, task.kind, True, "")
 
-    def _on_prompt_finished(self, token: int, ok: bool, error: str) -> None:
-        if token != self._speech_token:
+    def _speak_prompt_text(
+        self,
+        text: str,
+        *,
+        priority: int = PRIORITY_LYRIC_CUE,
+        kind: str = "prompt",
+    ) -> None:
+        if not text:
             return
-        self._prompt_active = False
         now = time.monotonic()
-        self._prompt_finished_at = now
-        self._protected_until = (
-            now + PROMPT_CONFIG["speechProtectionSeconds"]
-            if self.store.state.run_state == "following" else 0.0
+        lang = self._voice_language()
+        pros = self._prosody(lang)
+        voice_id = self.voice.describe(lang)
+        est_dur = self.duration_estimator.estimate_seconds(text, voice_id, pros["rate"])
+        self._speech_token += 1
+        task = SpeechTask(
+            token=self._speech_token,
+            priority=priority,
+            text=str(text),
+            lang=lang,
+            kind=kind,
+            created_at=now,
+            est_duration=est_dur,
+            ear_override=None,
+            max_wait_seconds=3.5 if kind == "remind" else 0.0,
         )
+        run_now, preempt = self.speech_arbiter.submit(task, now)
+        if run_now is None:
+            return
+        if preempt:
+            self.voice.cancel()
+        self._dispatch_speech_task(run_now)
+
+    def _on_speech_task_finished(self, token: int, kind: str, ok: bool, error: str) -> None:
+        now = time.monotonic()
+        next_task = self.speech_arbiter.on_finished(token, now)
+        if kind in {"prompt", "remind"}:
+            self._prompt_active = False
+            self._prompt_finished_at = now
+            self._protected_until = (
+                now + PROMPT_CONFIG["speechProtectionSeconds"]
+                if self.store.state.run_state == "following" else 0.0
+            )
+            if self.store.state.run_state == "following":
+                self._send_reset_dedup(clear_buffer=False)
         if not ok and error:
             log.warning(f"Voice Prompter 2 提词语音播报失败：{error}")
+        if next_task is not None:
+            self._dispatch_speech_task(next_task)
 
-    def announce(self, text: str) -> None:
-        """零延迟界面与快捷键播报：先打断旧语音，优先走已热机宿主或 0ms NVDA 直出。"""
+    def _on_prompt_finished(self, token: int, ok: bool, error: str) -> None:
+        self._on_speech_task_finished(token, "prompt", ok, error)
+
+    def announce(self, text: str, *, priority: int | None = None) -> None:
+        """带优先级的零延迟界面与指令播报：高优提词进行中绝不被低优状态打断，且绝不多语音库叠声。"""
         if not self.ready or not text:
             return
         text_str = str(text)
+        now = time.monotonic()
         self._announce_token += 1
         lang = self._voice_language()
         pros = self._prosody(lang)
-        if self.voice.uses_independent_host(lang):
-            # 若共享宿主已热机，直接 <1ms 写管道发声；未热机绝不阻塞，直接 0ms 走 NVDA！
-            if self.voice.speak(
-                lang, text_str,
-                rate=pros["rate"], pitch=pros["pitch"], volume=pros["volume"],
-                ear_override="both",
-            ):
-                return
+        voice_id = self.voice.describe(lang)
+        est_dur = self.duration_estimator.estimate_seconds(text_str, voice_id, pros["rate"])
+        if priority is None:
+            # 正在跟随中，一般状态提示默认为低优先级（不抢占正在念的歌词）；指令反馈/空闲时为中优先级
+            is_bg_status = text_str.startswith(("正在", "伴奏同步", "已载入"))
+            eff_prio = PRIORITY_STATUS if is_bg_status else PRIORITY_COMMAND_ACK
+        else:
+            eff_prio = int(priority)
+        self._speech_token += 1
+        task = SpeechTask(
+            token=self._speech_token,
+            priority=eff_prio,
+            text=text_str,
+            lang=lang,
+            kind="status" if eff_prio <= PRIORITY_STATUS else "command",
+            created_at=now,
+            est_duration=est_dur,
+            ear_override="both",
+            max_wait_seconds=2.5 if eff_prio == PRIORITY_COMMAND_ACK else 0.0,
+        )
+        run_now, preempt = self.speech_arbiter.submit(task, now)
+        if run_now is None:
+            return
+        if preempt:
+            self.voice.cancel()
+        self._dispatch_speech_task(run_now)
+
+    def preview_voice(self, identifier: str, text: str, rate: int, pitch: int, volume: int, output_device: str, ear_channel: str) -> None:
+        self.voice.cancel()
         try:
             speech.cancelSpeech()
         except Exception:
             pass
-        speech.speak([text_str], priority=speech.Spri.NOW)
-
-    def preview_voice(self, identifier: str, text: str, rate: int, pitch: int, volume: int, output_device: str, ear_channel: str) -> None:
         driver, voice_id = split_voice(identifier)
         if not driver:
-            try:
-                speech.cancelSpeech()
-            except Exception:
-                pass
             speech.speak([text], priority=speech.Spri.NOW)
             return
         # 复用共享语音池，已在列表中加载过音色的驱动可 0ms 直接试听，无需重新冷启动进程！
@@ -1818,6 +2469,7 @@ class PrompterController:
         old_dev = settings.get("computeDevice")
         old_ear = settings.get("promptEarChannel")
         settings.update(new_values)
+        settings.save_to_disk()
         if runtime_changed:
             clear_runtime_cache()
             if not self.store.state.is_active:
@@ -1899,6 +2551,19 @@ class PrompterController:
     def on_song_dialog_closed(self, dialog) -> None:
         if self._song_dialog is dialog:
             self._song_dialog = None
+
+    def open_lx_source_dialog(self, parent=None) -> None:
+        if self._alive(self._lx_dialog):
+            self._lx_dialog.Raise()
+            self._lx_dialog.Show()
+            return
+        from ..ui.lx_source_dialog import LxSourceDialog
+        self._lx_dialog = LxSourceDialog(parent or gui.mainFrame, self)
+        self._lx_dialog.Show()
+
+    def on_lx_dialog_closed(self, dialog) -> None:
+        if self._lx_dialog is dialog:
+            self._lx_dialog = None
 
     def request_devices(self, backend: str) -> None:
         if self._sidecar and self._sidecar.running:
@@ -2447,8 +3112,8 @@ class PrompterController:
             except Exception:
                 pass
         try:
-            gui.mainFrame.Unbind(wx.EVT_TIMER, handler=self._on_tick, source=self._ui_timer)
-            gui.mainFrame.Unbind(wx.EVT_TIMER, handler=self._on_clipboard_tick, source=self._clip_timer)
+            self._ui_timer.Unbind(wx.EVT_TIMER, handler=self._on_tick)
+            self._clip_timer.Unbind(wx.EVT_TIMER, handler=self._on_clipboard_tick)
         except Exception:
             pass
         try:
@@ -2464,6 +3129,7 @@ class PrompterController:
         self._settings_dialog = None
         self._center_dialog = None
         self._song_dialog = None
+        self._lx_dialog = None
         self.document = None
         self.command_layer.leave()
         log.info("Voice Prompter 0.1.0 已卸载")

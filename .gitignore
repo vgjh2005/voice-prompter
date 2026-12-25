@@ -21,6 +21,8 @@ build/
 .models/
 models/
 wheel-cache/
+lx_sources/
+lx_*.js
 *.onnx
 *.safetensors
 *.bin

@@ -27,7 +27,7 @@ _INLINE_LRC_TIME = re.compile(r"<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>")
 _SRT_RANGE = re.compile(
     r"^\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})[.,](\d{1,3})"
 )
-_LRC_META = re.compile(r"^\[(ti|ar|al|by|offset)\s*:(.*)\]$", re.IGNORECASE)
+_LRC_META = re.compile(r"^\[(ti|ar|al|by|offset|length)\s*:(.*)\]$", re.IGNORECASE)
 _CREDIT_LINE = re.compile(
     r"^\s*(?:作词|作曲|编曲|词|曲|原唱|演唱|歌手|制作人|混音|和声|吉他|贝斯|鼓手|钢琴|录音|监制|词曲|OP|SP)\s*[:：]",
     re.IGNORECASE,
@@ -209,8 +209,271 @@ def parse_srt_or_vtt(text: str) -> tuple[list[Utterance], dict[str, str]]:
     return utterances, {}
 
 
-def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
-    """解析标准 LRC 与增强逐字 LRC，支持一行多时间戳展开、offset 偏移、精确句尾时间和元数据提取。"""
+_LEADING_STAGE_TAG = re.compile(r"^\s*(?:[\(\（\[【][^\]\)）】]{1,18}[\]\)）】]\s*)+")
+_COLON_PREFIX_RE = re.compile(r"^\s*([^:：，,。！？!?]{1,22}?)\s*[:：]\s*(.*)$")
+_ARTIST_DELIM_RE = re.compile(r"[/、,&，+]+|\b(?:feat\.?|ft\.?)\b", re.IGNORECASE)
+_TITLE_DASH_RE = re.compile(r"\s+[-—–]\s+")
+_PURE_DECOR_RE = re.compile(r"^[\s\-—–~～_=·•.。…*★☆♪♫♬]+$")
+
+
+def _extract_artist_tokens(artist: str) -> set[str]:
+    """拆分歌手字段为归一化集合（含括号内别名，用于纯结构识别头行与合唱歌手标记）。"""
+    out: set[str] = set()
+    if not artist:
+        return out
+    for part in _ARTIST_DELIM_RE.split(artist):
+        p = part.strip()
+        if not p:
+            continue
+        full = normalize_text(p)
+        if full:
+            out.add(full)
+        # 提取括号内别名，如 "梁心颐 (Lara)" -> "梁心颐", "lara"
+        for m in re.finditer(r"[\(\（\[【]([^\]\)）】]{1,20})[\]\)）】]", p):
+            alias = normalize_text(m.group(1))
+            if alias:
+                out.add(alias)
+        base = normalize_text(re.split(r"[\(\（\[【]", p, maxsplit=1)[0])
+        if base:
+            out.add(base)
+    return out
+
+
+def _is_composed_of_tokens(norm_text: str, tokens: set[str]) -> bool:
+    """判断 norm_text 是否完全由 tokens 中的若干项拼接组成（顺序无关）。"""
+    if not norm_text or not tokens:
+        return False
+    if norm_text in tokens:
+        return True
+    rem = norm_text
+    matched = 0
+    for tok in sorted(tokens, key=len, reverse=True):
+        if not tok:
+            continue
+        while tok in rem:
+            rem = rem.replace(tok, "", 1)
+            matched += 1
+    return matched > 0 and not rem
+
+
+def _looks_like_artist_prefix(prefix_raw: str, artist_tokens: set[str]) -> bool:
+    """判断冒号前标签是否属于目标歌手（全名、别名、组合或 >=2 字局部简称）。"""
+    p_norm = normalize_text(prefix_raw)
+    if not p_norm:
+        return False
+    if _is_composed_of_tokens(p_norm, artist_tokens):
+        return True
+    parts = [normalize_text(x) for x in _ARTIST_DELIM_RE.split(prefix_raw) if normalize_text(x)]
+    if parts and all(
+        any(part == at or (len(part) >= 2 and (part in at or at in part)) for at in artist_tokens)
+        for part in parts
+    ):
+        return True
+    return False
+
+
+def _clean_lrc_entries(
+    raw_entries: list[tuple[float, str, float | None, tuple[tuple[str, float, float], ...]]],
+    metadata: dict[str, str],
+    *,
+    title: str = "",
+    artist: str = "",
+) -> list[tuple[float, str, float | None, tuple[tuple[str, float, float], ...]]]:
+    """纯结构+统计 LRC 清洗引擎：彻底跳过歌名/歌手头行、演职员元信息与合唱歌手标记，只保留纯净歌词正文。"""
+    if not raw_entries:
+        return raw_entries
+
+    eff_title = title or metadata.get("ti", "")
+    eff_artist = artist or metadata.get("ar", "")
+    title_norm = normalize_text(eff_title)
+    title_base_norm = normalize_text(re.split(r"[\(\（\[【\-—–]", eff_title, maxsplit=1)[0]) if eff_title else ""
+    artist_tokens = _extract_artist_tokens(eff_artist)
+    meta_tokens = set(artist_tokens)
+    if title_norm:
+        meta_tokens.add(title_norm)
+    if title_base_norm:
+        meta_tokens.add(title_base_norm)
+
+    # 1. 识别开头连续的元信息/演职员块（位于第一句真正歌词之前）
+    #    以及统计全曲重复出现的“短标签 + 冒号”前缀（合唱歌手/分部标记的高频结构特征）
+    prefix_counts: dict[str, int] = {}
+    prefix_samples: list[tuple[str, str, str] | None] = []
+    for _ts, lyric, _ee, _w in raw_entries:
+        m = _COLON_PREFIX_RE.match(lyric)
+        if m:
+            left_raw = m.group(1).strip()
+            right_raw = m.group(2).strip()
+            left_norm = normalize_text(left_raw)
+            if left_norm and len(left_norm) <= 10:
+                prefix_counts[left_norm] = prefix_counts.get(left_norm, 0) + 1
+                prefix_samples.append((left_raw, left_norm, right_raw))
+                continue
+        prefix_samples.append(None)
+
+    # 判断开头的连续元信息/制作人员区块边界（最多扫描前 45 行，一旦遇到首句真正歌词即停止）
+    opening_meta_end = 0
+    n_total = len(raw_entries)
+    for i in range(min(n_total, 45)):
+        ts, lyric, _ee, _w = raw_entries[i]
+        l_norm = normalize_text(lyric)
+        if not l_norm or _PURE_DECOR_RE.match(lyric):
+            opening_meta_end = i + 1
+            continue
+        # 整行被括号包裹的开头声明/标注（如 "(未经著作权人许可...)"）
+        if _STAGE_TAG.fullmatch(lyric) or (
+            (lyric.startswith("(") and lyric.endswith(")"))
+            or (lyric.startswith("（") and lyric.endswith("）"))
+            or (lyric.startswith("[") and lyric.endswith("]"))
+            or (lyric.startswith("【") and lyric.endswith("】"))
+        ):
+            opening_meta_end = i + 1
+            continue
+        # 显式演职员行
+        if _CREDIT_LINE.match(lyric):
+            opening_meta_end = i + 1
+            continue
+        # 开头歌名 / 歌手 / "歌名 - 歌手" 头行
+        is_title_artist_header = False
+        if meta_tokens and _is_composed_of_tokens(l_norm, meta_tokens):
+            is_title_artist_header = True
+        elif _TITLE_DASH_RE.search(lyric) and ts <= 30.0:
+            left_d, right_d = _TITLE_DASH_RE.split(lyric, maxsplit=1)
+            ln, rn = normalize_text(left_d), normalize_text(right_d)
+            if (
+                (title_base_norm and (title_base_norm in ln or title_base_norm in rn))
+                or (artist_tokens and (_is_composed_of_tokens(ln, artist_tokens) or _is_composed_of_tokens(rn, artist_tokens)))
+                or (i == 0 and ts <= 10.0 and len(ln) <= 24 and len(rn) <= 24)
+            ):
+                is_title_artist_header = True
+        if is_title_artist_header and ts <= 35.0:
+            opening_meta_end = i + 1
+            continue
+        # 开头连续“短标签 : 值”元信息/制作人员块（纯结构+频次判定，零词表硬编码）：
+        # - 制作人员/声明标签（词/曲/鼓/PGM/Program/录音室/本作品声明 等）在开头仅出现 1 次且非歌手名；
+        # - 合唱分部标签（男:/女:/合:/周杰伦:）在全曲反复出现 (>=2 次) 或命中歌手名，遇到它们立刻结束开头区块！
+        ps = prefix_samples[i]
+        if ps is not None and ts <= 55.0:
+            left_raw, left_norm, right_raw = ps
+            right_norm = normalize_text(right_raw)
+            is_singer_tag = (
+                _looks_like_artist_prefix(left_raw, artist_tokens)
+                or prefix_counts.get(left_norm, 0) >= 2
+                or (len(left_norm) == 1 and len(right_norm) >= 7)
+            )
+            if not is_singer_tag and len(left_norm) <= 10:
+                if right_raw and not re.search(r"[！？!?]", right_raw):
+                    opening_meta_end = i + 1
+                    continue
+            elif not right_raw:
+                opening_meta_end = i + 1
+                continue
+        # 一旦遇到第一句真正歌词，停止开头元信息区块扫描
+        break
+
+    # 检测结尾演职员/曲末挂尾声明块（最后最多 8 行，倒序扫描）
+    track_len_sec = 0.0
+    len_raw = (metadata.get("length") or "").strip()
+    if ":" in len_raw:
+        try:
+            parts = len_raw.split(":")
+            if len(parts) == 2:
+                track_len_sec = int(parts[0]) * 60 + float(parts[1])
+            elif len(parts) == 3:
+                track_len_sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        except Exception:
+            track_len_sec = 0.0
+
+    closing_meta_start = n_total
+    for i in range(n_total - 1, max(opening_meta_end - 1, n_total - 9), -1):
+        _ts, lyric, _ee, _w = raw_entries[i]
+        # 纯时间结构特征：挂在全曲末尾（距 [length] <= 1.5s）且与上一句相隔 >= 12s 的尾注行不可能是演唱歌词
+        if (
+            track_len_sec > 30.0
+            and i > opening_meta_end
+            and abs(_ts - track_len_sec) <= 1.5
+            and (_ts - raw_entries[i - 1][0]) >= 12.0
+        ):
+            closing_meta_start = i
+            continue
+        if _PURE_DECOR_RE.match(lyric) or _CREDIT_LINE.match(lyric):
+            closing_meta_start = i
+            continue
+        if (
+            (lyric.startswith("(") and lyric.endswith(")"))
+            or (lyric.startswith("（") and lyric.endswith("）"))
+            or (lyric.startswith("【") and lyric.endswith("】"))
+        ):
+            closing_meta_start = i
+            continue
+        ps = prefix_samples[i]
+        if ps is not None:
+            left_raw, left_norm, right_raw = ps
+            is_singer_tag = (
+                _looks_like_artist_prefix(left_raw, artist_tokens)
+                or prefix_counts.get(left_norm, 0) >= 2
+            )
+            if not is_singer_tag and len(left_norm) <= 10 and right_raw and not re.search(r"[！？!?]", right_raw):
+                closing_meta_start = i
+                continue
+        break
+
+    # 收集全曲确认的“分部/歌手前缀集合”（出现 >=2 次的短冒号前缀 或 命中歌手名 或 单字分部）
+    singer_prefixes: set[str] = set()
+    for i in range(opening_meta_end, closing_meta_start):
+        ps = prefix_samples[i]
+        if ps is None:
+            continue
+        left_raw, left_norm, _right_raw = ps
+        if (
+            len(left_norm) == 1
+            or _looks_like_artist_prefix(left_raw, artist_tokens)
+            or (len(left_norm) <= 6 and prefix_counts.get(left_norm, 0) >= 2)
+        ):
+            singer_prefixes.add(left_norm)
+
+    cleaned: list[tuple[float, str, float | None, tuple[tuple[str, float, float], ...]]] = []
+    for i in range(opening_meta_end, closing_meta_start):
+        ts, lyric, exact_end, words = raw_entries[i]
+        text = lyric.strip()
+        if not text or _PURE_DECOR_RE.match(text):
+            continue
+        if _CREDIT_LINE.match(text):
+            continue
+
+        # 去掉行首括号舞台/分部标签，如 (男)、【合】、(周杰伦)、[合唱]
+        text = _LEADING_STAGE_TAG.sub("", text).strip()
+        if not text:
+            continue
+
+        # 去掉行首合唱歌手/分部冒号前缀，如 "男：..."、"女：..."、"合：..."、"周杰伦：..."、"梁心颐/周杰伦：..."
+        m = _COLON_PREFIX_RE.match(text)
+        if m:
+            left_raw = m.group(1).strip()
+            right_raw = m.group(2).strip()
+            left_norm = normalize_text(left_raw)
+            if left_norm in singer_prefixes or _looks_like_artist_prefix(left_raw, artist_tokens):
+                text = _LEADING_STAGE_TAG.sub("", right_raw).strip()
+                if not text:
+                    continue
+
+        # 跳过单独成行的歌手名、分部名或标题头（如合唱中间单独一行的 "周杰伦" / "梁心颐" / "合"）
+        t_norm = normalize_text(text)
+        if not t_norm:
+            continue
+        if _is_composed_of_tokens(t_norm, artist_tokens):
+            continue
+        if t_norm in singer_prefixes and len(t_norm) <= 6:
+            continue
+        if len(cleaned) == 0 and meta_tokens and _is_composed_of_tokens(t_norm, meta_tokens):
+            continue
+
+        cleaned.append((ts, text, exact_end, words))
+
+    return cleaned or raw_entries
+
+
+def parse_lrc(text: str, *, title: str = "", artist: str = "") -> tuple[list[Utterance], dict[str, str]]:
+    """解析标准 LRC 与增强逐字 LRC，支持一行多时间戳展开、offset 偏移、精确句尾时间和自动歌词清洗。"""
     metadata: dict[str, str] = {}
     offset_seconds = 0.0
     raw_entries: list[tuple[float, str, float | None, tuple[tuple[str, float, float], ...]]] = []
@@ -242,9 +505,6 @@ def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
         lyric, exact_end, words = _parse_enhanced_inline(raw_lyric, offset_seconds=offset_seconds)
         if not lyric:
             continue
-        # 跳过纯演职员信息行（如 “作词：施人诚”）以免提词器念出无关信息
-        if _CREDIT_LINE.match(lyric):
-            continue
         normalized = normalize_text(lyric)
         if not normalized:
             continue
@@ -258,9 +518,11 @@ def parse_lrc(text: str) -> tuple[list[Utterance], dict[str, str]]:
         raise DocumentError("LRC 文件中未找到可演唱的歌词行")
 
     raw_entries.sort(key=lambda item: item[0])
+    cleaned_entries = _clean_lrc_entries(raw_entries, metadata, title=title, artist=artist)
+
     utterances: list[Utterance] = []
-    for idx, (ts, lyric, exact_end, words) in enumerate(raw_entries[:MAX_UTTERANCES]):
-        next_ts = raw_entries[idx + 1][0] if idx + 1 < len(raw_entries) else None
+    for idx, (ts, lyric, exact_end, words) in enumerate(cleaned_entries[:MAX_UTTERANCES]):
+        next_ts = cleaned_entries[idx + 1][0] if idx + 1 < len(cleaned_entries) else None
         if exact_end is not None and exact_end > ts:
             end_ts = min(exact_end, next_ts) if (next_ts is not None and next_ts > ts) else exact_end
             has_exact = True
@@ -455,6 +717,30 @@ def load_text_file(path: str) -> str:
     raise DocumentError("无法识别文件编码，请另存为 UTF-8 格式")
 
 
+def _parse_lrc_length(raw: str) -> float:
+    """解析 LRC [length:mm:ss] 或纯秒数，失败返回 0.0。"""
+    s = (raw or "").strip()
+    if not s:
+        return 0.0
+    m = re.match(r"^(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?$", s)
+    if m:
+        mins = int(m.group(1))
+        secs = int(m.group(2))
+        frac_str = m.group(3) or "0"
+        if len(frac_str) == 1:
+            frac = int(frac_str) / 10.0
+        elif len(frac_str) == 2:
+            frac = int(frac_str) / 100.0
+        else:
+            frac = int(frac_str[:3]) / 1000.0
+        return round(max(0.0, mins * 60.0 + secs + frac), 1)
+    try:
+        val = float(s)
+        return round(val, 1) if val > 0 else 0.0
+    except ValueError:
+        return 0.0
+
+
 class TimedDocument:
     """统一文稿模型：同时承载纯文本演讲稿/歌词与带时间戳 LRC 歌词。"""
 
@@ -466,6 +752,7 @@ class TimedDocument:
         from_clipboard: bool = False,
         title: str = "",
         artist: str = "",
+        album: str = "",
     ):
         if not text or not text.strip():
             raise DocumentError("文稿内容为空")
@@ -482,7 +769,13 @@ class TimedDocument:
         self.index = 0
 
         if is_lrc_content(text):
-            self.utterances, self.metadata = parse_lrc(text)
+            stem = os.path.splitext(os.path.basename(source_path))[0] if source_path else ""
+            hint_artist, hint_title = artist, title
+            if stem and not hint_title and not hint_artist and " - " in stem:
+                left, right = stem.split(" - ", 1)
+                if left.strip() and right.strip():
+                    hint_artist, hint_title = left.strip(), right.strip()
+            self.utterances, self.metadata = parse_lrc(text, title=hint_title, artist=hint_artist)
             self.is_timed = True
         elif is_srt_or_vtt_content(text):
             self.utterances, self.metadata = parse_srt_or_vtt(text)
@@ -491,10 +784,32 @@ class TimedDocument:
             self.utterances = segment_plain_text(text, mode=mode)
             self.is_timed = False
 
-        self.title = title or self.metadata.get("ti") or (
-            os.path.splitext(os.path.basename(source_path))[0] if source_path else ""
-        )
-        self.artist = artist or self.metadata.get("ar", "")
+        stem = os.path.splitext(os.path.basename(source_path))[0] if source_path else ""
+        fallback_artist = ""
+        fallback_title = stem
+        if stem and not title and not self.metadata.get("ti") and not artist and not self.metadata.get("ar"):
+            if " - " in stem:
+                left, right = stem.split(" - ", 1)
+                if left.strip() and right.strip():
+                    fallback_artist = left.strip()
+                    fallback_title = right.strip()
+
+        self.title = title or self.metadata.get("ti") or fallback_title
+        self.artist = artist or self.metadata.get("ar") or fallback_artist
+        self.album = album or self.metadata.get("al", "")
+
+    @property
+    def estimated_duration(self) -> float:
+        """返回歌曲时长（秒）：优先 [length:] 元数据，否则取时间轴末句时间。"""
+        meta_len = _parse_lrc_length(self.metadata.get("length", ""))
+        if meta_len > 0.0:
+            return meta_len
+        if self.is_timed and self.utterances:
+            last = self.utterances[-1]
+            t = last.end_time if (last.end_time is not None and last.end_time > 0) else last.start_time
+            if t is not None and t > 0:
+                return round(float(t), 1)
+        return 0.0
 
     def __len__(self) -> int:
         return len(self.utterances)

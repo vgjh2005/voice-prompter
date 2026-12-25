@@ -93,9 +93,11 @@ class LanguagePackEditorDialog(wx.Dialog):
         self._synth_ids = [""] + [s.identifier for s in self._synths]
         self._synth_labels = ["（回退使用普通话默认提词语音）"] + [f"{s.label} ({s.identifier})" for s in self._synths]
         self._voice_ids: list[str] = [""]
+        self._voices_loaded_for = ""
         self._pending_voice = ""
         self._driver_profiles: dict[str, dict] = settings.get_voice_driver_profiles()
         self._current_driver = ""
+        self._updating_voice_controls = False
         self._homophones_src = ""
         self._phonetic_src = ""
         self._template_homophones_text: str | None = None
@@ -335,12 +337,22 @@ class LanguagePackEditorDialog(wx.Dialog):
                 self._phonetic_src = dlg.GetPath()
                 self.phon_ctrl.SetValue(self._phonetic_src)
 
+    def _resolve_voice_id(self, driver: str) -> str:
+        if not driver:
+            return ""
+        if self._voices_loaded_for == driver:
+            sel_v = self.voice_choice.GetSelection()
+            if 0 <= sel_v < len(self._voice_ids) and self._voice_ids[sel_v]:
+                return str(self._voice_ids[sel_v])
+        return str(self._pending_voice or "")
+
     def _snapshot_driver_profile(self, drv: str | None = None) -> None:
+        if self._updating_voice_controls:
+            return
         driver = self._current_driver if drv is None else drv
         if not driver:
             return
-        sel_v = self.voice_choice.GetSelection()
-        vid = self._voice_ids[sel_v] if 0 <= sel_v < len(self._voice_ids) else self._pending_voice
+        vid = self._resolve_voice_id(driver)
         lang_code = self.code_ctrl.GetValue().strip().lower()
         settings.set_voice_driver_profile_in_map(
             self._driver_profiles,
@@ -357,24 +369,34 @@ class LanguagePackEditorDialog(wx.Dialog):
         sel = self.driver_choice.GetSelection()
         new_driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
         self._current_driver = new_driver
+        self._voices_loaded_for = ""
+        self._voice_ids = [""]
         lang_code = self.code_ctrl.GetValue().strip().lower()
         saved = settings.get_voice_driver_profile(new_driver, lang=lang_code, profiles=self._driver_profiles)
-        if saved:
-            self._pending_voice = str(saved.get("voice") or "")
-            self.rate_spin.SetValue(max(0, min(100, int(saved.get("rate", self.rate_spin.GetValue())))))
-            self.pitch_spin.SetValue(max(0, min(100, int(saved.get("pitch", self.pitch_spin.GetValue())))))
-            self.vol_spin.SetValue(max(0, min(100, int(saved.get("volume", self.vol_spin.GetValue())))))
-        else:
-            self._pending_voice = ""
+        self._updating_voice_controls = True
+        try:
+            if saved:
+                self._pending_voice = str(saved.get("voice") or "")
+                self.rate_spin.SetValue(max(0, min(100, int(saved.get("rate", 58)))))
+                self.pitch_spin.SetValue(max(0, min(100, int(saved.get("pitch", 50)))))
+                self.vol_spin.SetValue(max(0, min(100, int(saved.get("volume", 100)))))
+            else:
+                self._pending_voice = ""
+                self.rate_spin.SetValue(58)
+                self.pitch_spin.SetValue(50)
+                self.vol_spin.SetValue(100)
+        finally:
+            self._updating_voice_controls = False
         self._load_voices()
 
     def _load_voices(self) -> None:
         sel = self.driver_choice.GetSelection()
         driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
+        self._voices_loaded_for = ""
+        self._voice_ids = [""]
         if not driver:
             self.voice_choice.Set(["（回退使用普通话默认提词语音）"])
             self.voice_choice.SetSelection(0)
-            self._voice_ids = [""]
             return
         self.voice_choice.Set(["（正在读取音色列表…）"])
         self.voice_choice.SetSelection(0)
@@ -395,23 +417,31 @@ class LanguagePackEditorDialog(wx.Dialog):
         cur_driver = self._synth_ids[sel] if 0 <= sel < len(self._synth_ids) else ""
         if cur_driver != driver:
             return
-        if not voices:
-            self.voice_choice.Set(["（默认音色）"])
-            self.voice_choice.SetSelection(0)
-            self._voice_ids = [""]
-            return
-        self._voice_ids = [v.voice for v in voices]
-        labels = [f"{v.label}" + (f" [{v.language}]" if v.language else "") for v in voices]
-        self.voice_choice.Set(labels)
-        idx = self._voice_ids.index(self._pending_voice) if self._pending_voice in self._voice_ids else 0
-        self.voice_choice.SetSelection(idx)
+        self._updating_voice_controls = True
+        try:
+            if not voices:
+                self.voice_choice.Set(["（默认音色）"])
+                self.voice_choice.SetSelection(0)
+                self._voice_ids = [""]
+                self._voices_loaded_for = driver
+                return
+            self._voice_ids = [v.voice for v in voices]
+            labels = [f"{v.label}" + (f" [{v.language}]" if v.language else "") for v in voices]
+            self.voice_choice.Set(labels)
+            idx = self._voice_ids.index(self._pending_voice) if self._pending_voice in self._voice_ids else 0
+            self.voice_choice.SetSelection(idx)
+            self._pending_voice = self._voice_ids[idx]
+            self._voices_loaded_for = driver
+        finally:
+            self._updating_voice_controls = False
 
     def _selected_voice_ident(self) -> str:
         sel_d = self.driver_choice.GetSelection()
         driver = self._synth_ids[sel_d] if 0 <= sel_d < len(self._synth_ids) else ""
-        sel_v = self.voice_choice.GetSelection()
-        vid = self._voice_ids[sel_v] if 0 <= sel_v < len(self._voice_ids) else ""
-        return f"{driver}|{vid}" if (driver and vid) else ""
+        if not driver:
+            return ""
+        vid = self._resolve_voice_id(driver)
+        return f"{driver}|{vid}"
 
     def _on_preview(self, _event) -> None:
         sample = self.sample_ctrl.GetValue().strip() or f"{self.name_ctrl.GetValue().strip() or '新语言'} 语音试听。"

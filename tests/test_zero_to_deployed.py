@@ -599,7 +599,7 @@ def test_smart_deploy_planner_and_multi_select():
     assert p2["runtimeProfiles"] == ["qwen"] and p2["missingModels"] == ["medium", "high"] and p2["alreadyReadyModels"] == ["low"]
     assert rt_mod.plan_smart_deployment(["low"], qwen_rt, models_none)["runtimeProfiles"] == ["sherpa"]
     # 校验每个 requirement_pins 集合严格无污染
-    assert set(rt_mod.requirement_pins("base").keys()) == {"numpy", "sounddevice", "soxr"}
+    assert set(rt_mod.requirement_pins("base").keys()) == {"numpy", "sounddevice", "soxr", "av"}
     assert set(rt_mod.requirement_pins("sherpa").keys()) == {"sherpa-onnx", "sherpa-onnx-core"}
     assert "sherpa-onnx" not in rt_mod.requirement_pins("qwen")
     assert "sherpa-onnx" not in rt_mod.requirement_pins("full")

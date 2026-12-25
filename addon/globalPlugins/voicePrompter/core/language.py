@@ -16,6 +16,51 @@ from .language_packs import get_registry
 _CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5}
 _PICK_CANDIDATE = re.compile(r"^(?:选|选择)?第?([一二两三四五1-5])(?:个|首)?$")
 
+# 支持用语音指定搜歌来源（如“用QQ音乐搜索歌曲稻香”、“网易云搜歌后来”、“搜索歌曲酷狗稻香”）
+_LYRICS_SOURCE_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("qqmusic", ("qq音乐", "qq", "扣扣音乐", "腾讯音乐")),
+    ("netease", ("网易云音乐", "网易云", "云音乐")),
+    ("kugou", ("酷狗音乐", "酷狗")),
+    ("kuwo", ("酷我音乐", "酷我")),
+    ("migu", ("咪咕音乐", "咪咕")),
+)
+
+
+def _extract_source_and_search_query(
+    norm: str,
+    search_phrases: list[str],
+    prefix_norm: str,
+) -> tuple[str | None, str]:
+    """解析带可选来源前缀/中缀的搜歌语音命令，返回 (source_key_or_None, query)。"""
+    # 1. 先检查“用/在/从 + 来源 + 搜歌动词 + 查询词”，例如“用qq音乐搜索歌曲稻香”或“qq音乐搜歌稻香”
+    for lead in ("用", "在", "从", ""):
+        for src_key, aliases in _LYRICS_SOURCE_ALIASES:
+            for alias in aliases:
+                for phrase in search_phrases:
+                    p_norm = normalize_text(phrase)
+                    if not p_norm:
+                        continue
+                    combined = f"{lead}{alias}{p_norm}"
+                    query = _match_search_prefix(norm, combined, prefix_norm)
+                    if query:
+                        return src_key, query
+
+    # 2. 再检查常规“搜歌动词 + [用/在/从 + 来源] + 查询词”，例如“搜索歌曲用qq音乐稻香”或“搜索歌曲稻香”
+    for phrase in search_phrases:
+        p_norm = normalize_text(phrase)
+        query = _match_search_prefix(norm, p_norm, prefix_norm)
+        if not query:
+            continue
+        for lead in ("用", "在", "从", ""):
+            for src_key, aliases in _LYRICS_SOURCE_ALIASES:
+                for alias in aliases:
+                    tag = f"{lead}{alias}"
+                    if query.startswith(tag) and len(query) > len(tag):
+                        return src_key, query[len(tag):].strip()
+        return None, query
+
+    return None, ""
+
 
 class LanguageTracker:
     """简洁的语言模式容器（已移除自动语言锁定检测：自动模式始终保持 auto，仅手动切换才固定语种）。"""
@@ -57,14 +102,36 @@ class LanguageTracker:
         return self._reg().display_name(self.language)
 
 
+_COMMAND_HOMOPHONES = (
+    ("题词", "提词"),
+    ("体词", "提词"),
+    ("替词", "提词"),
+    ("梯词", "提词"),
+    ("提示", "提词"),
+)
+
+
+def _canonicalize_command_text(norm: str) -> str:
+    """将常见轻量 ASR 同音错字归一化（仅用于完整指令短语精确匹配，不影响歌词正文）。"""
+    out = norm
+    for src, dst in _COMMAND_HOMOPHONES:
+        if src in out:
+            out = out.replace(src, dst)
+    return out
+
+
 def _match_command_phrase(norm: str, phrase_norm: str, prefix_norm: str) -> bool:
     if not phrase_norm:
         return False
     target = f"{prefix_norm}{phrase_norm}" if prefix_norm else phrase_norm
     if norm == target:
         return True
+    canon_norm = _canonicalize_command_text(norm)
+    canon_target = _canonicalize_command_text(target)
+    if canon_norm == canon_target:
+        return True
     # 如果用户设置了专属防误触前缀（如“小提”），允许在句尾连读说出“...小提下一句”也能立即触发
-    if prefix_norm and len(target) >= 3 and norm.endswith(target):
+    if prefix_norm and len(target) >= 3 and (norm.endswith(target) or canon_norm.endswith(canon_target)):
         return True
     return False
 
@@ -75,10 +142,17 @@ def _match_search_prefix(norm: str, phrase_norm: str, prefix_norm: str) -> str:
     target = f"{prefix_norm}{phrase_norm}" if prefix_norm else phrase_norm
     if norm.startswith(target):
         return norm[len(target):].strip()
+    canon_norm = _canonicalize_command_text(norm)
+    canon_target = _canonicalize_command_text(target)
+    if canon_norm.startswith(canon_target):
+        return canon_norm[len(canon_target):].strip()
     if prefix_norm and len(target) >= 3:
         pos = norm.find(target)
         if pos >= 0:
             return norm[pos + len(target):].strip()
+        pos = canon_norm.find(canon_target)
+        if pos >= 0:
+            return canon_norm[pos + len(canon_target):].strip()
     return ""
 
 
@@ -133,16 +207,16 @@ def parse_voice_command(
         for k, v in commands.items():
             cmd_map[k] = list(v or [])
 
-    # 1. 搜索歌曲前缀命令（可较长，因为后面紧跟歌名或歌词，允许最多 32 字符）
-    if len(norm) <= 32:
-        for phrase in cmd_map.get("search_song", ()):
-            p_norm = normalize_text(phrase)
-            query = _match_search_prefix(norm, p_norm, prefix_norm)
-            if query:
-                # 若跟随中且用户未设前缀，要求查询词 >= 2 字以防误触；其余情况 >= 1 字即可
-                min_q = 2 if (following and not prefix_norm) else 1
-                if len(query) >= min_q:
-                    return ("search_query", query)
+    # 1. 搜索歌曲前缀命令（支持指定来源如“用QQ音乐搜歌稻香”，允许最多 36 字符）
+    if len(norm) <= 36:
+        src_key, query = _extract_source_and_search_query(norm, cmd_map.get("search_song", ()), prefix_norm)
+        if query:
+            # 若跟随中且用户未设前缀，要求查询词 >= 2 字以防误触；其余情况 >= 1 字即可
+            min_q = 2 if (following and not prefix_norm) else 1
+            if len(query) >= min_q:
+                if src_key:
+                    return ("search_query_source", f"{src_key}|{query}")
+                return ("search_query", query)
 
     if len(norm) > 22:
         return None
@@ -160,14 +234,20 @@ def parse_voice_command(
     if not prefix_norm and norm in {"当前语言", "现在是什么语言", "语言状态"}:
         return ("language", "status")
 
-    # 3. 核心控制命令（上一句/下一句/再读一遍/从头开始/哼唱识别/暂停/继续/停止/提前听下一句/切换模式）
+    # 3. 核心控制与播放器语音命令
     control_keys = (
         "prev_sentence",
         "next_sentence",
         "repeat_current",
         "restart_document",
         "sing_search",
-        "repeat_next",
+        "play_pause",
+        "play_resume",
+        "play_stop",
+        "play_prev",
+        "play_next",
+        "play_rewind",
+        "play_forward",
         "pause",
         "resume",
         "stop",

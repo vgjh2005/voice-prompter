@@ -207,11 +207,67 @@ def check_local_lyrics_cache():
     try:
         lib = LocalLyricsLibrary(str(tmp))
         lrc = "[00:10.00]后来我总算学会了如何去爱\n[00:16.00]可惜你早已远去消失在人海\n"
-        saved = lib.save_song("后来", "刘若英", lrc, source="lrclib")
+        saved = lib.save_song("后来", "刘若英", lrc, source="lrclib", album="我等你", duration=341.0)
         assert saved.is_file() and saved.suffix == ".lrc"
+        lrc_one = "[00:12.00]忍不住化身一条固执的鱼\n[00:18.00]逆着洋流独自游到底\n"
+        lib.save_song("默", "那英", lrc_one, source="qqmusic", album="默", duration=325.0)
+
+        listed = {c.title: c for c in lib.list_songs()}
+        assert listed["后来"].album == "我等你" and listed["后来"].duration == 341.0
+        assert "专辑：我等你" in listed["后来"].display_name and "时长：05:41" in listed["后来"].display_name
+        assert listed["默"].album == "默" and listed["默"].duration == 325.0
+
         # 用带同音错字的清唱片段离线秒查！
         hits = lib.search("我总算学汇了如和去爱", limit=3, language="zh")
         assert hits and hits[0].title == "后来" and hits[0].has_lrc, f"本地音素搜歌失败：{hits}"
+        # 歌手在前歌名在后、空格分词、专辑名离线搜歌
+        hits_rev = lib.search("刘若英 后来", limit=3, language="zh")
+        assert hits_rev and hits_rev[0].title == "后来", f"歌手+歌名离线搜歌失败：{hits_rev}"
+        hits_album = lib.search("我等你", limit=3, language="zh")
+        assert hits_album and hits_album[0].title == "后来", f"专辑名离线搜歌失败：{hits_album}"
+        # 单字歌名离线搜歌，且不因歌词含单字而误命中无关歌曲
+        hits_one = lib.search("默", limit=3, language="zh")
+        assert hits_one and hits_one[0].title == "默" and len(hits_one) == 1, f"单字歌名离线搜歌失败：{hits_one}"
+        hits_lyric_char = lib.search("鱼", limit=3, language="zh")
+        assert not hits_lyric_char, f"单字不应误命中歌词正文：{hits_lyric_char}"
+
+        # 在线搜歌支持单字歌名、5 大 LX 平台对齐（不含 lrclib）与防 DJ/试听桥接过滤
+        from sidecar.lyrics_service import (
+            OnlineSongResult,
+            _DEFAULT_SOURCES,
+            _build_query_variants,
+            _score_full_text_fallback,
+            _title_artist_match_score,
+            build_lx_music_info,
+            is_clean_bridge_candidate,
+            normalize_sources,
+        )
+        assert set(_DEFAULT_SOURCES) == {"qqmusic", "netease", "kugou", "kuwo", "migu"}
+        assert "lrclib" not in _DEFAULT_SOURCES
+        assert normalize_sources(["咪咕"]) == ["migu"] and normalize_sources(["酷我"]) == ["kuwo"]
+        assert build_lx_music_info("kuwo:440613", "稻香", "周杰伦", duration=223.0)[0] == "kw"
+        assert build_lx_music_info("migu:60054704974", "稻香", "周杰伦", duration=223.0)[0] == "mg"
+        assert _build_query_variants("默") == ["默"], "单字歌名被查询构建器过滤"
+        assert _title_artist_match_score("默", "默", "那英", "zh", raw_query="默") == 1.0
+        assert _title_artist_match_score("默", "默 (Live)", "那英", "zh", raw_query="默") >= 0.85
+        assert _score_full_text_fallback(["默默喜欢你"], "默", "zh", "其他歌") == (0.0, "")
+        r = OnlineSongResult(song_id="qqmusic:abc", title="默", artist="那英", source="qqmusic", has_lrc=True, score=1.0, duration=325.0, album="默")
+        assert r.to_dict()["album"] == "默" and r.to_dict()["duration"] == 325.0
+        # 纯算法防串（零词表硬编码）：结构化限定、任意未请求后缀、30秒试听与时长离群均被拦截，用户显式请求的限定版本正常放行
+        good_c = OnlineSongResult("qqmusic:1", "稻香", "周杰伦", "qqmusic", True, 1.0, duration=223.0)
+        dj_c = OnlineSongResult("qqmusic:2", "稻香 (DJ版)", "周杰伦", "qqmusic", True, 1.0, duration=223.0)
+        remix_c = OnlineSongResult("migu:3", "稻香 (Remix摇滚版)", "周杰伦", "migu", True, 1.0, duration=223.0)
+        unseen_c = OnlineSongResult("kuwo:6", "稻香 (任意未见过的自定义后缀)", "周杰伦", "kuwo", True, 1.0, duration=223.0)
+        trial_c = OnlineSongResult("kugou:4", "稻香", "周杰伦", "kugou", True, 1.0, duration=38.0)
+        wrong_dur_c = OnlineSongResult("netease:5", "稻香", "周杰伦", "netease", True, 1.0, duration=310.0)
+        live_c = OnlineSongResult("qqmusic:7", "稻香 (Live)", "周杰伦", "qqmusic", True, 1.0, duration=223.0)
+        assert is_clean_bridge_candidate("稻香", "周杰伦", 223.0, good_c) is True
+        assert is_clean_bridge_candidate("稻香", "周杰伦", 223.0, dj_c) is False
+        assert is_clean_bridge_candidate("稻香", "周杰伦", 223.0, remix_c) is False
+        assert is_clean_bridge_candidate("稻香", "周杰伦", 223.0, unseen_c) is False
+        assert is_clean_bridge_candidate("稻香", "周杰伦", 223.0, trial_c) is False
+        assert is_clean_bridge_candidate("稻香", "周杰伦", 223.0, wrong_dur_c) is False
+        assert is_clean_bridge_candidate("稻香 (Live)", "周杰伦", 223.0, live_c) is True
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -229,6 +285,44 @@ def check_voice_commands_and_rate():
     assert parse_voice_command("第2个", following=False, has_candidates=True) == ("pick_candidate", "2")
     assert parse_voice_command("搜歌后来", following=False) == ("search_query", "后来")
     assert parse_voice_command("搜索歌曲稻香", following=True) == ("search_query", "稻香")
+    assert parse_voice_command("停止播放", following=True) == ("control", "play_stop")
+    assert parse_voice_command("暂停播放", following=True) == ("control", "play_pause")
+    assert parse_voice_command("继续播放", following=True) == ("control", "play_resume")
+    assert parse_voice_command("上一首", following=True) == ("control", "play_prev")
+    assert parse_voice_command("下一首", following=True) == ("control", "play_next")
+    assert parse_voice_command("快退", following=True) == ("control", "play_rewind")
+    assert parse_voice_command("快进", following=True) == ("control", "play_forward")
+    assert parse_voice_command("提前听下一句", following=True) is None
+
+    # 纯算法 LRC 清洗验收：跳过歌名-歌手头行、任意制作人员块、合唱歌手前缀与单独歌手行
+    duet_lrc = "\n".join([
+        "[ti:珊瑚海]",
+        "[ar:周杰伦 / 梁心颐]",
+        "[00:00.00]珊瑚海 - 周杰伦/梁心颐",
+        "[00:01.00]作词：方文山",
+        "[00:02.00]母带工程：某某某",
+        "[00:03.00]和声编写：张三",
+        "[00:18.00]男：海平面远方开始阴霾",
+        "[00:24.00]女：悲伤要怎么平静纯白",
+        "[00:29.50]周杰伦",
+        "[00:30.00]周杰伦：我的脸上始终挟带",
+        "[00:35.00]梁心颐：一抹浅浅的无奈",
+        "[00:40.00]合：转身离开 分手说不出来",
+        "[00:46.00](男) 海鸟跟鱼相爱",
+        "[00:51.00]【合】只是一场意外",
+        "[03:55.00]混音室：某录音棚",
+    ])
+    duet_doc = TimedDocument(duet_lrc, mode="singing_accompaniment", title="珊瑚海", artist="周杰伦 / 梁心颐")
+    got_lines = [u.text for u in duet_doc.utterances]
+    assert got_lines == [
+        "海平面远方开始阴霾",
+        "悲伤要怎么平静纯白",
+        "我的脸上始终挟带",
+        "一抹浅浅的无奈",
+        "转身离开 分手说不出来",
+        "海鸟跟鱼相爱",
+        "只是一场意外",
+    ], f"LRC 清洗未去净冗余信息：{got_lines}"
 
     # 直播防误触前缀 + 用户自定义短关键字 + 留空禁用命令
     custom_cmds = {"next_sentence": ["过下一条"], "prev_sentence": [], "search_song": ["点歌"]}
@@ -245,16 +339,61 @@ def check_voice_commands_and_rate():
     lt.set_manual("yue")
     assert lt.locked and lt.language == "yue" and lt.mode == "yue"
 
-    # 每种语音接口参数记忆测试
+    # 每种语音接口参数记忆与随机压测（含带反斜杠的 SAPI5/OneCore 注册表音色 ID、跨语种隔离与磁盘落盘重载）
+    import random as _rnd
     vp_settings.reset_fallback()
-    pmap = {}
-    vp_settings.set_voice_driver_profile_in_map(pmap, "NewAISound", voice="xiaoyan", rate=55, pitch=33, volume=100, lang="zh")
-    vp_settings.set_voice_driver_profile_in_map(pmap, "sapi4_32", voice="v1", rate=19, pitch=27, volume=22, lang="zh")
-    vp_settings.save_voice_driver_profiles(pmap)
-    p1 = vp_settings.get_voice_driver_profile("NewAISound", lang="zh")
-    p2 = vp_settings.get_voice_driver_profile("sapi4_32", lang="zh")
-    assert p1 and p1["rate"] == 55 and p1["pitch"] == 33
-    assert p2 and p2["rate"] == 19 and p2["volume"] == 22
+    prof_tmp = Path(tempfile.mkdtemp(prefix="vp2-vprof-test-"))
+    try:
+        prof_file = prof_tmp / "voicePrompterV2_voice_profiles.json"
+        vp_settings.set_voice_profiles_file_for_test(prof_file)
+        drivers_and_voices = {
+            "sapi5": [r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices\Tokens\TTS_MS_ZH-CN_HUIHUI_11.0", r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices\Tokens\TTS_MS_EN-US_ZIRA_11.0"],
+            "sapi5_32": [r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech\Voices\Tokens\MSTTS_V110_zhCN_KangkangM", ""],
+            "sapi4_32": ["Microsoft Mary", "VW Hui (Chinese) 'quoted'"],
+            "oneCore": [r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_zhCN_YaoyaoM", r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens\MSTTS_V110_zhHK_TracyM"],
+            "espeak": ["cmn", "yue", "en"],
+            "NewAISound": ["xiaoyan", "xiaomei"],
+            "vocalizer_expressive2": ["Ting-Ting", "Sin-Ji"],
+            "ibmtts": ["zh-cn", "en-us"],
+            "silence": [""],
+        }
+        rng = _rnd.Random(20261225)
+        expected: dict[tuple[str, str], dict] = {}
+        pmap: dict[str, dict] = {}
+
+        # 先验证用户示例场景：sapi5 64位 = 50/80/20，sapi4_32 = 72/35/90
+        vp_settings.set_voice_driver_profile_in_map(pmap, "sapi5", voice=drivers_and_voices["sapi5"][0], rate=50, pitch=80, volume=20, lang="zh")
+        vp_settings.set_voice_driver_profile_in_map(pmap, "sapi4_32", voice=drivers_and_voices["sapi4_32"][0], rate=72, pitch=35, volume=90, lang="zh")
+        vp_settings.save_voice_driver_profiles(pmap)
+        assert prof_file.is_file()
+        vp_settings.reset_fallback()
+        p_s5 = vp_settings.get_voice_driver_profile("sapi5", lang="zh")
+        p_s4 = vp_settings.get_voice_driver_profile("sapi4_32", lang="zh")
+        assert p_s5 == {"voice": drivers_and_voices["sapi5"][0], "rate": 50, "pitch": 80, "volume": 20}, f"sapi5 保存错误：{p_s5}"
+        assert p_s4 == {"voice": drivers_and_voices["sapi4_32"][0], "rate": 72, "pitch": 35, "volume": 90}, f"sapi4_32 保存错误：{p_s4}"
+
+        # 50 轮跨接口、跨语种随机参数压测 + 模拟重启清空内存后从磁盘完整回读
+        all_drivers = list(drivers_and_voices.keys())
+        for _round in range(50):
+            rng.shuffle(all_drivers)
+            for lang in ("zh", "yue", "ja"):
+                for drv in all_drivers:
+                    v = rng.choice(drivers_and_voices[drv])
+                    r = rng.randint(0, 100)
+                    p = rng.randint(0, 100)
+                    vol = rng.randint(0, 100)
+                    vp_settings.set_voice_driver_profile_in_map(pmap, drv, voice=v, rate=r, pitch=p, volume=vol, lang=lang)
+                    expected[(lang, drv)] = {"voice": v, "rate": r, "pitch": p, "volume": vol}
+            vp_settings.save_voice_driver_profiles(pmap)
+            vp_settings.reset_fallback()
+            reloaded = vp_settings.get_voice_driver_profiles()
+            for (lang, drv), exp in expected.items():
+                got = vp_settings.get_voice_driver_profile(drv, lang=lang, profiles=reloaded)
+                assert got == exp, f"压测不匹配 ({lang}:{drv}): expected={exp}, got={got}"
+    finally:
+        vp_settings.set_voice_profiles_file_for_test(None)
+        shutil.rmtree(prof_tmp, ignore_errors=True)
+    vp_settings.reset_fallback()
 
     # 剪贴板监视器空基线与防吞首次复制测试
     clip_events = []
@@ -667,11 +806,251 @@ def check_phase1_asr_enhancements():
     assert q_res.text == "后来我总算学会了" and "如何去爱" in captured_kwargs.get("context", "")
 
 
+def check_lx_source_and_player():
+    """离线闭环验证 LX Music 自定义源导入/在线更新/沙箱执行与内置伴奏播放器。"""
+    import http.server
+    import socketserver
+    import threading
+    import wave
+
+    from sidecar.audio_player import BuiltinAccompanimentPlayer
+    from sidecar.lx_source import LxSourceManager, find_node_executable, parse_script_metadata
+    from sidecar.lyrics_service import build_lx_music_info, strip_accompaniment_suffix
+
+    assert strip_accompaniment_suffix("稻香 (原版伴奏)") == "稻香"
+    assert strip_accompaniment_suffix("后来 (KTV版伴奏)") == "后来"
+    plat, info = build_lx_music_info("qqmusic:003aAYrm3GE0Ac", "稻香", "周杰伦", duration=223.0)
+    assert plat == "tx" and info["songmid"] == "003aAYrm3GE0Ac" and info["interval"] == "03:43"
+
+    script_template = """/**
+ * @name 测试LX音源
+ * @description 离线闭环测试自定义源
+ * @version {ver}
+ * @author TestAuthor
+ * @homepage https://example.local/lx
+ */
+const {{ EVENT_NAMES, request, on, send, utils }} = globalThis.lx;
+on(EVENT_NAMES.request, async ({{ source, action, info }}) => {{
+  const hash = utils.crypto.md5(info.musicInfo.songmid || 'x');
+  const buf = utils.buffer.from(hash, 'utf8');
+  const deflated = await utils.zlib.deflate(buf);
+  const inflated = await utils.zlib.inflate(deflated);
+  if (utils.buffer.bufToString(inflated, 'utf8') !== hash) throw new Error('zlib mismatch');
+  return await new Promise((resolve, reject) => {{
+    request('{base_url}/api?action=' + action + '&id=' + encodeURIComponent(info.musicInfo.songmid) + '&q=' + encodeURIComponent(info.type || ''), {{ method: 'GET' }}, (err, resp) => {{
+      if (err) return reject(err);
+      if (action === 'musicUrl') return resolve(resp.body.url);
+      if (action === 'lyric') return resolve({{ lyric: resp.body.lyric }});
+      reject(new Error('unsupported'));
+    }});
+  }});
+}});
+send(EVENT_NAMES.inited, {{
+  sources: {{
+    tx: {{ type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['128k', '320k'] }},
+    wy: {{ type: 'music', actions: ['musicUrl', 'lyric'], qualitys: ['128k', '320k'] }},
+  }},
+}});
+"""
+    meta = parse_script_metadata(script_template.format(ver="1.0.0", base_url="http://127.0.0.1"))
+    assert meta["name"] == "测试LX音源" and meta["version"] == "1.0.0" and meta["author"] == "TestAuthor"
+
+    tmp = Path(tempfile.mkdtemp(prefix="vp2-lx-test-"))
+    server = None
+    try:
+        # 1. 生成一段 0.3 秒静音 WAV 供本地播放与闭环测试
+        wav_path = tmp / "silence.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 4800)
+
+        state = {"ver": "1.0.0"}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                base = f"http://127.0.0.1:{self.server.server_address[1]}"
+                if self.path == "/README.md":
+                    md = (
+                        "# Mock LX Repo\n"
+                        f"```\n{base}/alpha/latest.js\n```\n"
+                        f"```\n{base}/broken/latest.js\n```\n"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                    self.send_header("Content-Length", str(len(md)))
+                    self.end_headers()
+                    self.wfile.write(md)
+                elif self.path.startswith("/source.js") or self.path.startswith("/alpha/latest.js"):
+                    body = script_template.format(ver=state["ver"], base_url=base).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/broken/latest.js"):
+                    body = b"/** @name BrokenSrc @version 0.1 */\nthrow new Error('broken');\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.startswith("/api"):
+                    payload = json.dumps({
+                        "url": f"{base}/audio.wav",
+                        "lyric": "[00:01.00]测试歌词第一句\n[00:04.00]测试歌词第二句\n",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                elif self.path.startswith("/audio.wav"):
+                    raw = wav_path.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        base_url = f"http://127.0.0.1:{port}"
+
+        if find_node_executable():
+            mgr = LxSourceManager(tmp / "lx_store")
+            # 1) 本地 .js 文件导入
+            local_js = tmp / "local_src.js"
+            local_js.write_text(script_template.format(ver="1.0.0", base_url=base_url), encoding="utf-8")
+            rec = mgr.import_file(str(local_js))
+            assert rec["init_ok"] is True, f"本地导入校验失败：{rec}"
+            assert "tx" in rec["sources"] and "wy" in rec["sources"]
+
+            # 2) 解析音频链接与歌词
+            url_res = mgr.resolve_music_url("qqmusic", {"songmid": "003aAYrm3GE0Ac", "name": "稻香", "singer": "周杰伦"})
+            assert url_res["ok"] and url_res["url"] == f"{base_url}/audio.wav", f"musicUrl 失败：{url_res}"
+            lrc_res = mgr.resolve_lyric("qqmusic", {"songmid": "003aAYrm3GE0Ac", "name": "稻香", "singer": "周杰伦"})
+            assert lrc_res["ok"] and "测试歌词第一句" in lrc_res["lyric"], f"lyric 失败：{lrc_res}"
+
+            # 3) 在线 URL 导入与在线更新（版本 1.0.0 -> 1.1.0）
+            rec_url = mgr.import_url(f"{base_url}/source.js")
+            assert rec_url["init_ok"] and rec_url["version"] == "1.0.0"
+            assert "QQ 音乐(tx)" in rec_url["platforms_summary"] and "320k MP3" in rec_url["formats_summary"]
+            state["ver"] = "1.1.0"
+            updated = mgr.update_source(rec_url["id"])
+            assert updated["init_ok"] and updated["version"] == "1.1.0" and updated["changed"] is True
+
+            # 4) 仓库追踪同步（自动发现可用源、过滤失效源、获取可复用在线地址、自动发现更新）
+            repo_mgr = LxSourceManager(tmp / "lx_repo_store")
+            state["ver"] = "2.0.0"
+            sync1 = repo_mgr.sync_repo(base_url)
+            assert sync1["ok"] and sync1["discovered"] == 2 and sync1["working"] == 1 and sync1["failed"] == 1 and sync1["added"] == 1, f"仓库首次同步失败：{sync1}"
+            ok_entries = [s for s in sync1["sources"] if s.get("init_ok")]
+            assert len(ok_entries) == 1 and ok_entries[0]["update_url"] == f"{base_url}/alpha/latest.js"
+            assert "QQ 音乐(tx)" in ok_entries[0]["platforms_summary"] and "128k MP3" in ok_entries[0]["formats_summary"]
+            # 模拟仓库内音源升级到 2.1.0，验证自动发现更新
+            state["ver"] = "2.1.0"
+            sync2 = repo_mgr.sync_repo(base_url)
+            assert sync2["ok"] and sync2["updated"] == 1 and sync2["working"] == 1, f"仓库增量更新失败：{sync2}"
+            upd_all = repo_mgr.update_all()
+            assert upd_all["ok"] and upd_all["total"] >= 1
+
+        # 4) 内置伴奏播放器离线闭环测试
+        events = []
+        player = BuiltinAccompanimentPlayer(on_state=lambda e: events.append(e), cache_dir=tmp / "acc_cache")
+        try:
+            player.play_file(str(wav_path), title="测试静音伴奏")
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not any(e.get("status") in {"playing", "ended", "error"} for e in events):
+                time.sleep(0.05)
+            assert any(e.get("status") in {"playing", "ended"} for e in events), f"内置伴奏播放器未能播放：{events}"
+            player.stop()
+        finally:
+            player.close()
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_speech_arbiter_and_subcue():
+    """验证语音优先级仲裁（高优提词抢占、低优让路、看门狗防卡死）与长句分拍拆分。"""
+    from voicePrompter.core.scheduler import LookaheadScheduler, split_long_lyric_cue
+    from voicePrompter.core.speech_arbiter import (
+        PRIORITY_COMMAND_ACK,
+        PRIORITY_LYRIC_CUE,
+        PRIORITY_STALL_REMIND,
+        PRIORITY_STATUS,
+        SpeechArbiter,
+        SpeechTask,
+    )
+
+    arb = SpeechArbiter()
+    t_status = SpeechTask(1, PRIORITY_STATUS, "正在加载", "zh", "status", 10.0, est_duration=1.5)
+    run, pre = arb.submit(t_status, 10.0)
+    assert run == t_status and not pre
+
+    # 最高优歌词到来 -> 立即抢占状态提示
+    t_cue = SpeechTask(2, PRIORITY_LYRIC_CUE, "沿途幸有你制造", "zh", "prompt", 10.2, est_duration=1.2)
+    run, pre = arb.submit(t_cue, 10.2)
+    assert run == t_cue and pre is True
+
+    # 低优状态在歌词播报期间到来 -> 自动让路丢弃，绝不打断歌词
+    t_status2 = SpeechTask(3, PRIORITY_STATUS, "伴奏已同步", "zh", "status", 10.5, est_duration=1.0)
+    run, pre = arb.submit(t_status2, 10.5)
+    assert run is None and not pre and arb.active == t_cue
+
+    # 中优指令确认在歌词播报期间到来 -> 不打断歌词，排队等歌词念完立刻补播
+    t_cmd = SpeechTask(4, PRIORITY_COMMAND_ACK, "已强制设为粤语", "yue", "command", 10.6, est_duration=1.0, max_wait_seconds=2.5)
+    run, pre = arb.submit(t_cmd, 10.6)
+    assert run is None and not pre and arb.active == t_cue
+
+    promoted = arb.on_finished(2, 11.4)
+    assert promoted == t_cmd and arb.last_prompt_finished_at == 11.4
+
+    # 高优阈值重读到来 -> 立刻抢占中优指令反馈，且看门狗超时自动解锁
+    t_rem = SpeechTask(5, PRIORITY_STALL_REMIND, "谁又不需要呵护", "zh", "remind", 11.5, est_duration=1.2)
+    run, pre = arb.submit(t_rem, 11.5)
+    assert run == t_rem and pre is True
+    timed_out, nxt = arb.poll_watchdog(15.0)
+    assert timed_out is True and nxt is None and not arb.is_busy and arb.last_prompt_finished_at == 15.0
+
+    # 长句分拍拆分验证
+    sp = split_long_lyric_cue("沿途幸有你制造憧憬中所有梦想", 6.68)
+    assert sp is not None and sp[0] == "沿途幸有你制造" and sp[1] == "憧憬中所有梦想" and 2.0 <= sp[2] <= 4.2
+    sp_space = split_long_lyric_cue("天青色等烟雨 而我在等你", 4.4)
+    assert sp_space is not None and sp_space[0] == "天青色等烟雨" and sp_space[1] == "而我在等你"
+    assert split_long_lyric_cue("谁又不需要呵护", 4.1) is None
+
+    # LookaheadScheduler 在长句时先报前半段，中段再报后半段
+    lrc = "[00:10.00]沿途幸有你制造憧憬中所有梦想\n[00:16.68]仍然值得辛苦但若是离开你\n"
+    doc = TimedDocument(lrc, mode="singing_accompaniment")
+    sched = LookaheadScheduler()
+    sched.sync_media_timeline(8.9, True, now=100.0)
+    a1 = sched.poll(doc, 100.0, voice_id="NewAISound:xiaoyan", rate=73, margin_seconds=0.2, min_lookahead=0.8, max_lookahead=2.0)
+    p1 = [a for a in a1 if a.kind == "prompt"]
+    assert len(p1) == 1 and p1[0].text == "沿途幸有你制造", f"应先报前半段：{p1}"
+    a2 = sched.poll(doc, 102.9, voice_id="NewAISound:xiaoyan", rate=73, margin_seconds=0.2, min_lookahead=0.8, max_lookahead=2.0)
+    p2 = [a for a in a2 if a.kind == "prompt"]
+    assert len(p2) == 1 and p2[0].text == "憧憬中所有梦想" and p2[0].reason == "sub_cue", f"应在句中报后半段：{p2}"
+
+
 def main() -> int:
     check_phonetics()
     check_lrc_and_document()
     check_hybrid_matcher()
     check_lookahead_scheduler()
+    check_speech_arbiter_and_subcue()
     check_state_and_menu_sync()
     check_local_lyrics_cache()
     check_voice_commands_and_rate()
@@ -681,6 +1060,7 @@ def main() -> int:
     check_phase4_forced_aligner()
     check_voice_host_ear_routing()
     check_exit_safety_guards()
+    check_lx_source_and_player()
     from tests.test_zero_to_deployed import run_all as run_zero_to_deployed
     run_zero_to_deployed()
     print("Voice Prompter 2.0 自动化自检：全部通过！")
