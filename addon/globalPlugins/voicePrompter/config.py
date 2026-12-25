@@ -110,20 +110,17 @@ DEFAULTS = {
     "stallReminderEnabled": True,
     "stallReminderSeconds": 2.0,
 
-    # 唱歌提前提词（LRC 时间轴 + 伴奏/弹唱）
+    # 唱歌提前提词（LRC 时间轴 + 伴奏/弹唱；min/max 由单一提前余量算法自动推导）
     "lookaheadMarginSeconds": 0.2,      # 念完提词后留给歌手吸气准备的反应余量（秒）
-    "minLookaheadSeconds": 0.8,         # 最短提前量（秒）
-    "maxLookaheadSeconds": 2.0,         # 最长提前量（秒）
-    "syncWithSystemMedia": True,        # 伴奏模式自动同步 Windows 正在播放的媒体时间轴（SMTC）
-    "interludeCueBeep": True,           # 长间奏开唱前 1 秒播放轻提示音帮助踩点
-    "interludeThresholdSeconds": 7.0,   # 超过此间隔视为长间奏
+    "minLookaheadSeconds": 0.7,         # 兼容旧配置字段（运行时由算法根据余量自动计算）
+    "maxLookaheadSeconds": 2.0,         # 兼容旧配置字段（运行时由算法根据余量自动计算）
+    "syncWithSystemMedia": True,        # 伴奏模式同步外部播放器时间进度（MPC-HC / SMTC）
+    "interludeCueBeep": False,          # 已停用（保留键以兼容旧配置）
+    "interludeThresholdSeconds": 7.0,   # 弹唱模式下超过此间隔视为长间奏
 
-    # 联网搜词、哼唱/伴奏识曲（ACRCloud）与本地缓存
+    # 本地歌词曲库目录（仅用于读取本地离线曲库与手动打轴保存）
     "allowOnlineLyrics": True,
     "lyricsDirectory": DEFAULT_LYRICS_DIR,
-    "acrHost": "",
-    "acrAccessKey": "",
-    "acrAccessSecret": "",
 
     # 音频输入、VAD 与识别增强
     "audioBackend": "wasapi",
@@ -147,11 +144,12 @@ DEFAULTS = {
     "promptEarChannel": "both",         # both / left / right
     "voiceDriverProfiles": "{}",        # JSON：为每种语音接口记住各自参数（音色/语速/语调/音量）
 
-    # 自定义语音命令（直播免手控制 + 防误触前缀）
+    # 自定义语音命令（按列表逐项勾选启停 + 可选防误触前缀）
     "voiceCommandsEnabled": True,
     "voiceCommandPrefix": "",
     "voiceCommandsAllowWhileFollowing": True,
     "voiceCommands": "{}",
+    "voiceCommandsDisabled": "[]",
 
     # 模型、语言包与运行环境
     "modelDirectory": DEFAULT_MODEL_DIR,

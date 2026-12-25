@@ -38,17 +38,14 @@ SPEC = {
     "restoreSession": f'boolean(default={DEFAULTS["restoreSession"]})',
     "stallReminderEnabled": f'boolean(default={DEFAULTS["stallReminderEnabled"]})',
     "stallReminderSeconds": f'float(min=0.8, max=8.0, default={DEFAULTS["stallReminderSeconds"]})',
-    "lookaheadMarginSeconds": f'float(min=0.2, max=3.0, default={DEFAULTS["lookaheadMarginSeconds"]})',
-    "minLookaheadSeconds": f'float(min=0.8, max=4.0, default={DEFAULTS["minLookaheadSeconds"]})',
-    "maxLookaheadSeconds": f'float(min=2.0, max=8.0, default={DEFAULTS["maxLookaheadSeconds"]})',
+    "lookaheadMarginSeconds": f'float(min=0.0, max=3.0, default={DEFAULTS["lookaheadMarginSeconds"]})',
+    "minLookaheadSeconds": f'float(min=0.5, max=4.0, default={DEFAULTS["minLookaheadSeconds"]})',
+    "maxLookaheadSeconds": f'float(min=1.2, max=8.0, default={DEFAULTS["maxLookaheadSeconds"]})',
     "syncWithSystemMedia": f'boolean(default={DEFAULTS["syncWithSystemMedia"]})',
     "interludeCueBeep": f'boolean(default={DEFAULTS["interludeCueBeep"]})',
     "interludeThresholdSeconds": f'float(min=3.0, max=20.0, default={DEFAULTS["interludeThresholdSeconds"]})',
     "allowOnlineLyrics": f'boolean(default={DEFAULTS["allowOnlineLyrics"]})',
     "lyricsDirectory": 'string(default="")',
-    "acrHost": 'string(default="")',
-    "acrAccessKey": 'string(default="")',
-    "acrAccessSecret": 'string(default="")',
     "audioBackend": f'string(default="{DEFAULTS["audioBackend"]}")',
     "wasapiDevice": 'string(default="")',
     "asioDevice": 'string(default="")',
@@ -71,6 +68,7 @@ SPEC = {
     "voiceCommandPrefix": 'string(default="")',
     "voiceCommandsAllowWhileFollowing": f'boolean(default={DEFAULTS["voiceCommandsAllowWhileFollowing"]})',
     "voiceCommands": 'string(default="{}")',
+    "voiceCommandsDisabled": 'string(default="[]")',
     "modelDirectory": 'string(default="")',
     "languagesDirectory": 'string(default="")',
     "recognizerRuntimeDirectory": 'string(default="")',
@@ -335,7 +333,21 @@ def get_voice_commands_overrides() -> dict[str, list[str]]:
     return result
 
 
-def get_effective_voice_commands(custom_packs=None) -> dict[str, list[str]]:
+def get_disabled_voice_commands() -> set[str]:
+    raw = get("voiceCommandsDisabled") or "[]"
+    if isinstance(raw, (list, tuple, set)):
+        parsed = list(raw)
+    else:
+        try:
+            parsed = json.loads(str(raw))
+        except Exception:
+            parsed = []
+    if not isinstance(parsed, list):
+        return set()
+    return {str(k).strip() for k in parsed if str(k).strip()}
+
+
+def get_effective_voice_commands(custom_packs=None, *, include_disabled: bool = False) -> dict[str, list[str]]:
     from .config import DEFAULT_VOICE_COMMANDS
     effective = {k: list(v) for k, v in DEFAULT_VOICE_COMMANDS.items()}
     if custom_packs:
@@ -349,13 +361,23 @@ def get_effective_voice_commands(custom_packs=None) -> dict[str, list[str]]:
                 effective[f"lang_{code}"] = cmds
     overrides = get_voice_commands_overrides()
     for key, phrases in overrides.items():
+        if include_disabled and not phrases and key in effective:
+            continue
         effective[key] = list(phrases)
+    if not include_disabled:
+        for key in get_disabled_voice_commands():
+            if key in effective:
+                effective[key] = []
     return effective
 
 
-def save_voice_commands_overrides(overrides: dict[str, list[str]]) -> None:
+def save_voice_commands_overrides(overrides: dict[str, list[str]], disabled: list[str] | set[str] | None = None) -> None:
     cleaned = {
         str(k): [str(x).strip() for x in (v or []) if str(x).strip()]
         for k, v in (overrides or {}).items()
     }
-    update({"voiceCommands": json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))})
+    payload = {"voiceCommands": json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))}
+    if disabled is not None:
+        dis_list = sorted({str(k).strip() for k in disabled if str(k).strip()})
+        payload["voiceCommandsDisabled"] = json.dumps(dis_list, ensure_ascii=False, separators=(",", ":"))
+    update(payload)

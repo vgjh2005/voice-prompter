@@ -92,6 +92,14 @@ def split_long_lyric_cue(text: str, line_duration: float) -> tuple[str, str, flo
     return None
 
 
+def compute_lookahead_bounds(margin_seconds: float) -> tuple[float, float]:
+    """根据单一提前提词余量自动推导安全的最小/最大提前量边界（秒），消除手动配置冲突。"""
+    m = max(0.0, min(3.0, float(margin_seconds)))
+    min_la = round(max(0.6, m + 0.5), 2)
+    max_la = round(min(3.2, max(min_la + 0.8, m + 1.8)), 2)
+    return min_la, max_la
+
+
 @dataclass(frozen=True)
 class CueAction:
     kind: str                  # "prompt" | "beep" | "sync_index"

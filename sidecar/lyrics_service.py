@@ -1309,62 +1309,6 @@ def _duration_bonus(item_duration: float, target_duration: float) -> float:
     return 0.02
 
 
-def resolve_acr_matches_to_lyrics(acr_matches: list, target_duration: float = 0.0, limit: int = 5) -> list[dict]:
-    """将 ACRCloud 识别出的哼唱/伴奏歌曲匹配自动拉取对应的带时间戳 LRC 歌词。"""
-    if not acr_matches:
-        return []
-
-    def fetch_one(match) -> dict | None:
-        query = f"{match.title} {match.artist}".strip() if match.artist else match.title
-        want_dur = match.duration_seconds or target_duration
-        found: list[OnlineSongResult] = []
-        for fn in (search_qqmusic, search_netease, search_kuwo, search_kugou, search_migu):
-            try:
-                found.extend(fn(query, limit=3))
-            except Exception:
-                continue
-        if not found:
-            return None
-        # 选择标题最匹配、且总时长最贴近识别结果（或当前伴奏）且带 LRC 的版本
-        norm_title = _normalize(match.title)
-        norm_artist = _normalize(match.artist)
-        best_item = None
-        best_rank = -1.0
-        for cand in found:
-            ct = _normalize(cand.title)
-            ca = _normalize(cand.artist)
-            t_score = 1.0 if (norm_title and norm_title == ct) else (0.85 if (norm_title and norm_title in ct) else 0.5)
-            a_score = 0.12 if (norm_artist and norm_artist in ca) else 0.0
-            rank = t_score + a_score + _duration_bonus(cand.duration, want_dur) + (0.08 if cand.has_lrc else 0.0)
-            if rank > best_rank:
-                best_rank = rank
-                best_item = cand
-        if best_item is None:
-            return None
-        lrc = fetch_online_lyrics(best_item.song_id, best_item.lyrics_text)
-        if lrc:
-            best_item.lyrics_text = lrc
-            best_item.has_lrc = bool(re.search(r"\[\d{1,3}:\d{1,2}", lrc))
-        src_label = "ACRCloud伴奏" if match.match_type == "music" else "ACRCloud哼唱"
-        lines = _extract_lyric_lines(best_item.lyrics_text)
-        best_item.source = src_label
-        best_item.score = round(min(1.0, max(0.85, match.score)), 3)
-        best_item.preview = lines[0][:48] if lines else ""
-        return best_item.to_dict()
-
-    resolved: list[dict] = []
-    with ThreadPoolExecutor(max_workers=min(5, len(acr_matches))) as pool:
-        futures = [pool.submit(fetch_one, m) for m in acr_matches[:limit]]
-        for fut in futures:
-            try:
-                res = fut.result()
-                if res:
-                    resolved.append(res)
-            except Exception:
-                continue
-    return resolved[:limit]
-
-
 def search_online_lyrics(
     query: str,
     limit: int = 6,

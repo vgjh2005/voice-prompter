@@ -158,22 +158,6 @@ def check_lookahead_scheduler():
     assert locked == 4.0 and abs(sched_off.current_song_time(300.0) - 10.0) < 0.01
     assert sched_off.nudge_offset(0.5) == 4.5
 
-    # ACRCloud 签名、WAV 打包与 music/humming 解析测试
-    import numpy as np
-    from sidecar.acrcloud import build_acr_signature, parse_acr_response, pcm_float32_to_wav_bytes
-    sig = build_acr_signature("demo_key", "demo_secret", "1700000000")
-    assert len(sig) == 28 and sig.endswith("=")
-    wav_bytes = pcm_float32_to_wav_bytes(np.zeros(16000, dtype=np.float32), 16000)
-    assert wav_bytes[:4] == b"RIFF" and b"WAVE" in wav_bytes[:16]
-    parsed = parse_acr_response({
-        "status": {"code": 0, "msg": "Success"},
-        "metadata": {
-            "humming": [{"title": "后来", "artists": [{"name": "刘若英"}], "score": 0.88, "duration_ms": 341000}],
-            "music": [{"title": "后来", "artists": [{"name": "刘若英"}], "score": 96, "duration_ms": 341000, "play_offset_ms": 14500}],
-        },
-    })
-    assert len(parsed) == 1 and parsed[0].match_type == "music" and parsed[0].play_offset_seconds == 14.5
-
 
 def check_state_and_menu_sync():
     # 纯函数校验菜单视图逻辑，不依赖 wx 实例！
@@ -1043,6 +1027,24 @@ def check_speech_arbiter_and_subcue():
     a2 = sched.poll(doc, 102.9, voice_id="NewAISound:xiaoyan", rate=73, margin_seconds=0.2, min_lookahead=0.8, max_lookahead=2.0)
     p2 = [a for a in a2 if a.kind == "prompt"]
     assert len(p2) == 1 and p2[0].text == "憧憬中所有梦想" and p2[0].reason == "sub_cue", f"应在句中报后半段：{p2}"
+
+    # 单一提前余量算法边界单调性校验（消除 min > max 配置冲突）
+    from voicePrompter.core.scheduler import compute_lookahead_bounds
+    lo0, hi0 = compute_lookahead_bounds(0.0)
+    lo2, hi2 = compute_lookahead_bounds(0.2)
+    lo15, hi15 = compute_lookahead_bounds(1.5)
+    assert 0.5 <= lo0 < hi0 and lo0 < lo2 < lo15 and hi0 < hi2 < hi15 <= 3.2
+
+    # 语音命令逐项勾选禁用：禁用后不触发，但保留关键字供重新勾选恢复
+    vp_settings.reset_fallback()
+    vp_settings.save_voice_commands_overrides({"next_sentence": ["下一句", "切一句"]}, disabled={"next_sentence"})
+    eff_run = vp_settings.get_effective_voice_commands(include_disabled=False)
+    eff_ui = vp_settings.get_effective_voice_commands(include_disabled=True)
+    assert eff_run["next_sentence"] == []
+    assert eff_ui["next_sentence"] == ["下一句", "切一句"]
+    assert parse_voice_command("下一句", commands=eff_run) is None
+    assert parse_voice_command("切一句", commands=eff_ui) == ("control", "next_sentence")
+    vp_settings.reset_fallback()
 
 
 def main() -> int:

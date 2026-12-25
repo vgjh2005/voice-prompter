@@ -35,7 +35,6 @@ from sidecar.lyrics_service import (
     fetch_lyrics_with_accompaniment_fallback,
     fetch_online_lyrics,
     normalize_sources,
-    resolve_acr_matches_to_lyrics,
     resolve_direct_fallback_audio_url,
     search_online_lyrics,
 )
@@ -580,7 +579,6 @@ class SidecarServer:
         def finish():
             try:
                 import numpy as np
-                from sidecar.acrcloud import identify_audio
                 from sidecar.vad import prepare_singing_clip_for_asr
                 self.writer.send("singSearchStage", request_id=active_req, stage="recognizing", message="录音结束，正在识别你刚才唱的歌词…")
                 if not chunks:
@@ -600,73 +598,32 @@ class SidecarServer:
                 norm_pcm = prepare_singing_clip_for_asr(pcm, sample_rate=SAMPLE_RATE)
                 req_lang = self._sing_config.get("language", "auto")
                 target_dur = float(self._sing_config.get("mediaDuration") or 0.0)
-                acr_host = str(self._sing_config.get("acrHost") or "").strip()
-                acr_key = str(self._sing_config.get("acrAccessKey") or "").strip()
-                acr_secret = str(self._sing_config.get("acrAccessSecret") or "").strip()
-                has_acr = bool(acr_host and acr_key and acr_secret)
-
-                # 并行执行：① 本地 ASR 歌词识别；② 若配置了 ACRCloud，则同步执行“伴奏指纹 + 纯哼唱识别”！
-                from concurrent.futures import ThreadPoolExecutor
                 asr_lang = "zh" if (req_lang == "auto" and self._actual_tier == "low") else req_lang
 
-                def run_asr():
-                    return self._asr.transcribe(
-                        norm_pcm,
-                        language=asr_lang,
-                        language_profiles=self._sing_config.get("languageProfiles") or self._language_profiles,
-                    ) if self._asr else None
-
-                def run_acr():
-                    if not has_acr:
-                        return [], ""
-                    return identify_audio(
-                        norm_pcm, host=acr_host, access_key=acr_key, access_secret=acr_secret,
-                        sample_rate=SAMPLE_RATE,
-                    )
-
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_asr = pool.submit(run_asr)
-                    fut_acr = pool.submit(run_acr)
-                    res = fut_asr.result()
-                    acr_matches, acr_err = fut_acr.result()
+                res = self._asr.transcribe(
+                    norm_pcm,
+                    language=asr_lang,
+                    language_profiles=self._sing_config.get("languageProfiles") or self._language_profiles,
+                ) if self._asr else None
 
                 text = (res.text if res else "").strip()
-                if not text and not acr_matches:
-                    hint = f"（ACRCloud：{acr_err}）" if acr_err else ""
+                if not text:
                     self.writer.send(
                         "singSearchResult", request_id=active_req, ok=False, text="", peak=round(peak, 4),
-                        message=f"听到了声音（峰值 {peak:.3f}），但未能识别出歌词或旋律{hint}，请贴近话筒再唱或哼一段再试。",
+                        message=f"听到了声音（峰值 {peak:.3f}），但未能识别出清晰歌词，请贴近话筒再唱一段再试。",
                     )
                     return
 
-                stage_label = (
-                    f"识别到歌词「{text}」" + ("并命中旋律识曲" if acr_matches else "")
-                    if text
-                    else f"旋律/哼唱命中《{acr_matches[0].title}》"
-                )
                 self.writer.send(
                     "singSearchStage", request_id=active_req, stage="searching",
-                    text=text or acr_matches[0].title, message=f"{stage_label}，正在拉取并校对 LRC 歌词…",
+                    text=text, message=f"识别到歌词「{text}」，正在拉取并校对 LRC 歌词…",
                 )
 
-                allow_online = bool(self._sing_config.get("allowOnlineLyrics", True))
-                acr_items = resolve_acr_matches_to_lyrics(acr_matches, target_duration=target_dur, limit=5) if (allow_online and acr_matches) else []
-                asr_items = []
-                if allow_online and text:
-                    search_lang = "yue" if (res and res.language == "yue") or req_lang == "yue" else "zh"
-                    asr_items = search_online_lyrics(text, limit=6, language=search_lang, target_duration=target_dur)
-
-                merged: list[dict] = []
-                seen: set[tuple[str, str]] = set()
-                for item in (*acr_items, *asr_items):
-                    key = (str(item.get("title", "")).lower(), str(item.get("artist", "")).lower())
-                    if key not in seen:
-                        seen.add(key)
-                        merged.append(item)
-                display_query = text or (f"哼唱/识曲：{acr_matches[0].title}" if acr_matches else "")
+                search_lang = "yue" if (res and res.language == "yue") or req_lang == "yue" else "zh"
+                asr_items = search_online_lyrics(text, limit=6, language=search_lang, target_duration=target_dur)
                 self.writer.send(
                     "singSearchResult", request_id=active_req, ok=True,
-                    text=display_query, peak=round(peak, 4), items=merged[:6], message="搜索完成",
+                    text=text, peak=round(peak, 4), items=asr_items[:6], message="搜索完成",
                 )
             except Exception as exc:
                 import traceback

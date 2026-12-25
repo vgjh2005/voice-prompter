@@ -44,7 +44,12 @@ from ..core.language_packs import get_registry
 from ..core.matcher import HybridMatcher
 from ..core.phonetics import sync_custom_language_packs
 from ..core.rate import SpeakingRateFollower
-from ..core.scheduler import LookaheadScheduler, SpeechDurationEstimator, format_prompt_text
+from ..core.scheduler import (
+    LookaheadScheduler,
+    SpeechDurationEstimator,
+    compute_lookahead_bounds,
+    format_prompt_text,
+)
 from ..core.speech_arbiter import (
     PRIORITY_COMMAND_ACK,
     PRIORITY_LYRIC_CUE,
@@ -630,10 +635,6 @@ class PrompterController:
             "context": self._build_context_window() if include_context else "",
             "modelDirectory": settings.get("modelDirectory"),
             "mediaDuration": self._media_duration,
-            "allowOnlineLyrics": bool(settings.get("allowOnlineLyrics")),
-            "acrHost": settings.get("acrHost") or "",
-            "acrAccessKey": settings.get("acrAccessKey") or "",
-            "acrAccessSecret": settings.get("acrAccessSecret") or "",
         }
 
     def _start_recognition_session(self) -> bool:
@@ -800,8 +801,8 @@ class PrompterController:
         src_labels = {"qqmusic": "QQ 音乐", "netease": "网易云音乐", "kugou": "酷狗音乐", "kuwo": "酷我音乐", "migu": "咪咕音乐"}
         explicit_sources = [s for s in (sources or []) if s]
 
-        # 仅离线模式或用户主动点击“本地离线搜索”：直接执行本地曲库完整匹配并给出明确状态反馈
-        if offline_only or not settings.get("allowOnlineLyrics"):
+        # 用户主动点击“本地离线搜索”：直接执行本地曲库完整匹配并给出明确状态反馈
+        if offline_only:
             self._search_pending_req_id = 0
             self._search_pending_deadline = 0.0
             if self._alive(self._song_dialog):
@@ -948,17 +949,7 @@ class PrompterController:
             not pref_plat or candidate.source == pref_plat
         )
         if can_use_inline_lyrics:
-            path = candidate.path
-            if candidate.source != "local":
-                saved = self.lyrics_library.save_song(
-                    candidate.title,
-                    candidate.artist,
-                    candidate.lyrics_text,
-                    candidate.source,
-                    album=candidate.album,
-                    duration=candidate.duration,
-                )
-                path = str(saved)
+            path = candidate.path if candidate.source == "local" else ""
             loaded = self.load_text(
                 candidate.lyrics_text,
                 source_path=path,
@@ -991,9 +982,9 @@ class PrompterController:
             )
         )
         msg = (
-            f"正在下载《{candidate.title}》的歌词，完成后自动启动{mode_name}跟随…"
+            f"正在获取《{candidate.title}》的歌词，完成后自动启动{mode_name}跟随…"
             if should_start
-            else f"正在下载《{candidate.title}》的 LRC 歌词并缓存到本地…"
+            else f"正在获取《{candidate.title}》的 LRC 歌词…"
         )
         if self._alive(self._song_dialog):
             self._song_dialog.show_status(msg)
@@ -1458,23 +1449,21 @@ class PrompterController:
                 return
             query = str(event.get("text") or "").strip()
             local_hits = self.lyrics_library.search(query, limit=10, language=self.language.language)
-            online_hits = []
-            if settings.get("allowOnlineLyrics"):
-                for it in (event.get("items") or []):
-                    online_hits.append(
-                        SongCandidate(
-                            song_id=str(it.get("song_id", "")),
-                            title=str(it.get("title", "")),
-                            artist=str(it.get("artist", "")),
-                            source=str(it.get("source", "online")),
-                            has_lrc=bool(it.get("has_lrc")),
-                            score=float(it.get("score", 0.8)),
-                            preview=str(it.get("preview", "")),
-                            lyrics_text=str(it.get("lyrics_text", "")),
-                            duration=float(it.get("duration") or 0.0),
-                            album=str(it.get("album", "")),
-                        )
-                    )
+            online_hits = [
+                SongCandidate(
+                    song_id=str(it.get("song_id", "")),
+                    title=str(it.get("title", "")),
+                    artist=str(it.get("artist", "")),
+                    source=str(it.get("source", "online")),
+                    has_lrc=bool(it.get("has_lrc")),
+                    score=float(it.get("score", 0.8)),
+                    preview=str(it.get("preview", "")),
+                    lyrics_text=str(it.get("lyrics_text", "")),
+                    duration=float(it.get("duration") or 0.0),
+                    album=str(it.get("album", "")),
+                )
+                for it in (event.get("items") or [])
+            ]
             merged = list(local_hits)
             seen = {(c.title.lower(), c.artist.lower()): idx for idx, c in enumerate(merged)}
             for item in online_hits:
@@ -1575,14 +1564,6 @@ class PrompterController:
             artist = str(event.get("artist") or "")
             lrc = str(event.get("lyricsText"))
             meta = getattr(self, "_pending_load_meta", None) or {}
-            saved = self.lyrics_library.save_song(
-                title,
-                artist,
-                lrc,
-                source=str(meta.get("source") or "online"),
-                album=str(meta.get("album") or ""),
-                duration=float(meta.get("duration") or 0.0),
-            )
             mode = self._pending_load_mode or "singing_accompaniment"
             resume_follow = bool(getattr(self, "_resume_follow_after_load", False))
             self._pending_load_mode = None
@@ -1590,7 +1571,7 @@ class PrompterController:
             self._resume_follow_after_load = False
             loaded = self.load_text(
                 lrc,
-                source_path=str(saved),
+                source_path="",
                 title=title,
                 artist=artist,
                 target_mode=mode,
@@ -1722,8 +1703,8 @@ class PrompterController:
                 registry=self.language_packs,
                 commands=settings.get_effective_voice_commands(self.language_packs.custom_packs()),
                 prefix=str(settings.get("voiceCommandPrefix") or ""),
-                enabled=bool(settings.get("voiceCommandsEnabled")),
-                allow_while_following=bool(settings.get("voiceCommandsAllowWhileFollowing")),
+                enabled=True,
+                allow_while_following=True,
             )
             if cmd is not None:
                 self._execute_voice_command(*cmd)
@@ -1930,16 +1911,18 @@ class PrompterController:
         if can_poll_scheduler:
             lang = self._voice_language()
             pros = self._prosody(lang)
+            margin_sec = float(settings.get("lookaheadMarginSeconds"))
+            min_la, max_la = compute_lookahead_bounds(margin_sec)
             actions = self.scheduler.poll(
                 self.document,
                 now,
                 voice_id=self.voice.describe(lang),
                 rate=pros["rate"],
                 length_mode=settings.get("promptLength"),
-                margin_seconds=float(settings.get("lookaheadMarginSeconds")),
-                min_lookahead=float(settings.get("minLookaheadSeconds")),
-                max_lookahead=float(settings.get("maxLookaheadSeconds")),
-                interlude_beep=bool(settings.get("interludeCueBeep")),
+                margin_seconds=margin_sec,
+                min_lookahead=min_la,
+                max_lookahead=max_la,
+                interlude_beep=False,
                 interlude_threshold=float(settings.get("interludeThresholdSeconds")),
             )
             for act in actions:
@@ -2436,7 +2419,6 @@ class PrompterController:
         msg = (
             f"状态：{st.run_state}；模式：{MODE_LABELS.get(st.mode, st.mode)}；{pos}；"
             f"语言：{st.language_status}；耳返声道：{EAR_CHANNEL_LABELS.get(settings.get('promptEarChannel'), '双耳')}；"
-            f"联网搜词：{'开启' if settings.get('allowOnlineLyrics') else '仅离线'}；"
             f"识别程序：{st.recognizer_status}"
         )
         self.announce(msg)
@@ -2512,6 +2494,8 @@ class PrompterController:
 
         if self.document and self.document.mode != settings.get("mode"):
             self.document.change_mode(settings.get("mode"))
+        if self._alive(self._song_dialog) and hasattr(self._song_dialog, "sync_mode"):
+            self._song_dialog.sync_mode(settings.get("mode"))
         self._sync_media_sync_state()
         self._sync_store_basics()
         if not self.store.state.is_active and (
